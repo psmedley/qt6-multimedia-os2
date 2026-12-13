@@ -43,9 +43,9 @@ std::set<QMediaFormat::VideoCodec> supportedVideoEncoders(QMediaFormat::FileForm
             QMediaFormat::VideoCodec::MotionJPEG, QMediaFormat::VideoCodec::AV1,
         };
         videoEncoders[QMediaFormat::FileFormat::Matroska] = {
-            QMediaFormat::VideoCodec::MPEG1, QMediaFormat::VideoCodec::MPEG2,
-            QMediaFormat::VideoCodec::MPEG4, QMediaFormat::VideoCodec::MotionJPEG,
-            QMediaFormat::VideoCodec::AV1,
+            QMediaFormat::VideoCodec::MPEG1,      QMediaFormat::VideoCodec::MPEG2,
+            QMediaFormat::VideoCodec::MPEG4,      QMediaFormat::VideoCodec::H264,
+            QMediaFormat::VideoCodec::MotionJPEG, QMediaFormat::VideoCodec::AV1,
         };
         videoEncoders[QMediaFormat::FileFormat::MPEG4] = {
             QMediaFormat::VideoCodec::MPEG1,      QMediaFormat::VideoCodec::MPEG2,
@@ -71,9 +71,8 @@ std::set<QMediaFormat::VideoCodec> supportedVideoEncoders(QMediaFormat::FileForm
             QMediaFormat::VideoCodec::MotionJPEG,
         };
         videoEncoders[QMediaFormat::FileFormat::Matroska] = {
-            QMediaFormat::VideoCodec::MPEG1,
-            QMediaFormat::VideoCodec::MPEG2,
-            QMediaFormat::VideoCodec::MPEG4,
+            QMediaFormat::VideoCodec::MPEG1,      QMediaFormat::VideoCodec::MPEG2,
+            QMediaFormat::VideoCodec::MPEG4,      QMediaFormat::VideoCodec::H264,
             QMediaFormat::VideoCodec::MotionJPEG,
         };
         videoEncoders[QMediaFormat::FileFormat::MPEG4] = {
@@ -100,9 +99,8 @@ std::set<QMediaFormat::VideoCodec> supportedVideoEncoders(QMediaFormat::FileForm
             QMediaFormat::VideoCodec::MotionJPEG,
         };
         videoEncoders[QMediaFormat::FileFormat::Matroska] = {
-            QMediaFormat::VideoCodec::MPEG1,
-            QMediaFormat::VideoCodec::MPEG2,
-            QMediaFormat::VideoCodec::MPEG4,
+            QMediaFormat::VideoCodec::MPEG1,      QMediaFormat::VideoCodec::MPEG2,
+            QMediaFormat::VideoCodec::MPEG4,      QMediaFormat::VideoCodec::H264,
             QMediaFormat::VideoCodec::MotionJPEG,
         };
         videoEncoders[QMediaFormat::FileFormat::MPEG4] = {
@@ -128,10 +126,9 @@ std::set<QMediaFormat::VideoCodec> supportedVideoEncoders(QMediaFormat::FileForm
             QMediaFormat::VideoCodec::MotionJPEG,
         };
         videoEncoders[QMediaFormat::FileFormat::Matroska] = {
-            QMediaFormat::VideoCodec::MPEG1,
-            QMediaFormat::VideoCodec::MPEG2,
-            QMediaFormat::VideoCodec::MPEG4,
-            QMediaFormat::VideoCodec::MotionJPEG,
+            QMediaFormat::VideoCodec::MPEG1, QMediaFormat::VideoCodec::MPEG2,
+            QMediaFormat::VideoCodec::MPEG4, QMediaFormat::VideoCodec::H264,
+            QMediaFormat::VideoCodec::H265,  QMediaFormat::VideoCodec::MotionJPEG,
         };
         videoEncoders[QMediaFormat::FileFormat::MPEG4] = {
             QMediaFormat::VideoCodec::MPEG1, QMediaFormat::VideoCodec::MPEG2,
@@ -692,6 +689,8 @@ QString enumToString(T enumValue)
     return QString("%1::%2::%3")
             .arg(metaEnum.scope(), metaEnum.name(), metaEnum.valueToKey(qToUnderlying(enumValue)));
 }
+
+using namespace QtMultimediaTest;
 
 class tst_qmediaformatbackend : public QIntegrationTestBase
 {

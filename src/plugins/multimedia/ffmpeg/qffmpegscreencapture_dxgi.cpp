@@ -15,7 +15,7 @@
 #include <QtCore/private/qsystemerror_p.h>
 #include <QtCore/private/qexpected_p.h>
 
-#include "D3d11.h"
+#include "d3d11.h"
 #include "dxgi1_2.h"
 
 #include <system_error>
@@ -401,8 +401,8 @@ public:
             if (bufSize != m_format.frameSize())
                 m_format.setFrameSize(bufSize);
 
-            if (m_format.streamFrameRate() != frameRate())
-                m_format.setStreamFrameRate(frameRate());
+            if (m_format.streamFrameRate() != activeFrameRate())
+                m_format.setStreamFrameRate(activeFrameRate());
 
             frame = QVideoFramePrivate::createFrame(std::move(buffer), format());
         } else {

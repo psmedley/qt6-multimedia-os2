@@ -24,6 +24,9 @@
 
 #include <QtFFmpegMediaPluginImpl/private/qffmpeghwaccel_p.h>
 
+#include <atomic>
+#include <optional>
+
 QT_BEGIN_NAMESPACE
 
 Q_DECLARE_JNI_CLASS(QtJniCamera2, "org/qtproject/qt/android/multimedia/qffmpeg/QtCamera2");
@@ -53,6 +56,7 @@ public:
     bool setCameraFormat(const QCameraFormat &format) override;
     void setFlashMode(QCamera::FlashMode mode) override;
     void setFocusDistance(float distance) override;
+    void setStillCaptureResolution(QSize resolution);
 
     // FocusModeAuto maps to CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE
     //
@@ -76,7 +80,7 @@ public:
 
     void capture();
     void updateExif(const QString &filename);
-public slots:
+public Q_SLOTS:
     void onApplicationStateChanged();
     void onCameraOpened();
     void onCameraDisconnect();
@@ -84,12 +88,13 @@ public slots:
     void frameAvailable(QJniObject image, bool takePhoto = false);
     void onCaptureSessionConfigured();
     void onCaptureSessionConfigureFailed();
+    void onStillReaderSwapFailed();
     void onCaptureSessionFailed(int reason, long frameNumber);
     void onSessionActive();
     void onSessionClosed();
     void onStillPhotoCaptureFailed();
 
-signals:
+Q_SIGNALS:
     void onStillPhotoCaptured(const QVideoFrame&);
     void onImageCaptureFailed(QImageCapture::Error error, const QString &errMsg);
 
@@ -100,6 +105,11 @@ private:
     QtVideo::Rotation rotation() const;
     void updateCameraCharacteristics();
     void cleanCameraCharacteristics();
+    QSize stillResolution() const;
+    void applyStillResolution();
+
+    void restartCamera();
+    void queueCameraRestart();
 
     State m_state = State::Closed;
     QCameraDevice m_cameraDevice;
@@ -117,6 +127,10 @@ private:
     bool m_wasActive = false;
 
     bool m_waitingForFirstFrame = false;
+    QSize m_videoResolution;
+    QSize m_requestedStillResolution;
+    QSize m_stillReaderSize;
+    std::atomic<bool> m_restartPending = false;
 };
 
 } // namespace QFFmpeg

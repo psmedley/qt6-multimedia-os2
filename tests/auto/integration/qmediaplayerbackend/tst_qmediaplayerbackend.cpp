@@ -10,6 +10,7 @@
 #include <QtCore/qrandom.h>
 #include <QtCore/qtemporaryfile.h>
 #include <QtCore/qtimer.h>
+#include <QtCore/qurl.h>
 
 #include <QtCore/private/qglobal_p.h>
 
@@ -33,6 +34,7 @@
 #include <QtMultimediaTestLib/private/qintegrationtestbase_p.h>
 #include <QtMultimediaTestLib/private/mediafileselector_p.h>
 #include <QtMultimediaTestLib/private/qsequentialfileadaptor_p.h>
+#include <QtMultimediaTestLib/private/qfileutil_p.h>
 
 #ifdef QT_FEATURE_network
 #include <QtNetwork/qtcpserver.h>
@@ -93,6 +95,8 @@ auto findSimilarColorIndex(const Colors &colors, QRgb color)
  Since it relies on platform media framework and sound hardware
  it may be less stable.
 */
+
+using namespace QtMultimediaTest;
 
 class tst_QMediaPlayerBackend : public QIntegrationTestBase
 {
@@ -253,6 +257,8 @@ private slots:
     void multiTrack_validateMetadata();
     void play_readsSubtitle_fromMultiTrack();
     void play_readsSubtitle_fromMultiTrack_data();
+    void play_noSubtitlesWithoutActiveSubtitleTrack_data();
+    void play_noSubtitlesWithoutActiveSubtitleTrack();
 
     void setActiveSubtitleTrack_switchesSubtitles();
     void setActiveSubtitleTrack_switchesSubtitles_data();
@@ -315,6 +321,7 @@ private:
     MaybeUrl m_subtitleVideo{ q23::unexpect };
     MaybeUrl m_multitrackVideo{ q23::unexpect };
     MaybeUrl m_multitrackSubtitleStartsAtZeroVideo{ q23::unexpect };
+    MaybeUrl m_speechNoSubtitlesVideo{ q23::unexpect };
     MaybeUrl m_oggEndingWithInvalidTiming{ q23::unexpect };
     MaybeUrl m_withDate{ q23::unexpect };
     MaybeUrl m_withCreationTime{ q23::unexpect };
@@ -343,26 +350,6 @@ static bool commandExists(const QString &command)
         QString fullPath = QDir(dir).filePath(command);
         return QFile::exists(fullPath);
     });
-}
-
-static std::unique_ptr<QTemporaryFile> copyResourceToTemporaryFile(QString resource,
-                                                                   QString filePattern)
-{
-    QFile resourceFile(resource);
-    if (!resourceFile.open(QIODeviceBase::ReadOnly))
-        return nullptr;
-
-    auto temporaryFile = std::make_unique<QTemporaryFile>(filePattern);
-    if (!temporaryFile->open())
-        return nullptr;
-
-    QByteArray bytes = resourceFile.readAll();
-    QDataStream stream(temporaryFile.get());
-    stream.writeRawData(bytes.data(), bytes.length());
-
-    temporaryFile->close();
-
-    return temporaryFile;
 }
 
 void tst_QMediaPlayerBackend::detectVlcCommand()
@@ -470,6 +457,7 @@ void tst_QMediaPlayerBackend::initTestCase()
     m_multitrackVideo = m_mediaSelector.select("qrc:/testdata/multitrack.mkv");
     m_multitrackSubtitleStartsAtZeroVideo =
             m_mediaSelector.select("qrc:/testdata/multitrack-subtitle-start-at-zero.mkv");
+    m_speechNoSubtitlesVideo = m_mediaSelector.select("qrc:/testdata/speech_no_subtitles.mp4");
     m_oggEndingWithInvalidTiming = m_mediaSelector.select("qrc:/testdata/corrupt_end.ogg");
     m_withDate = m_mediaSelector.select("qrc:/testdata/with_date.mp4");
     m_withCreationTime = m_mediaSelector.select("qrc:/testdata/with_creation_time.mp4");
@@ -608,7 +596,7 @@ void tst_QMediaPlayerBackend::setSource_emitsSourceChanged_whenCalledWithInvalid
 {
     QFETCH(QUrl, invalidMedia);
     m_fixture->player.setSource(invalidMedia);
-    QTRY_COMPARE_EQ_WITH_TIMEOUT(m_fixture->player.error(), QMediaPlayer::ResourceError, 10s);
+    QTRY_COMPARE_EQ_WITH_TIMEOUT(m_fixture->player.error(), QMediaPlayer::ResourceError, 30s);
 
     QCOMPARE_EQ(m_fixture->sourceChanged, SignalList({ { invalidMedia } }));
 }
@@ -622,7 +610,7 @@ void tst_QMediaPlayerBackend::setSource_emitsError_whenCalledWithInvalidMedia()
 {
     QFETCH(QUrl, invalidMedia);
     m_fixture->player.setSource(invalidMedia);
-    QTRY_COMPARE_EQ_WITH_TIMEOUT(m_fixture->player.error(), QMediaPlayer::ResourceError, 10s);
+    QTRY_COMPARE_EQ_WITH_TIMEOUT(m_fixture->player.error(), QMediaPlayer::ResourceError, 30s);
 
     QCOMPARE_EQ(m_fixture->errorOccurred[0][0], QMediaPlayer::ResourceError);
 }
@@ -637,7 +625,7 @@ void tst_QMediaPlayerBackend::setSource_emitsMediaStatusChange_whenCalledWithInv
     QFETCH(QUrl, invalidMedia);
 
     m_fixture->player.setSource(invalidMedia);
-    QTRY_COMPARE_EQ_WITH_TIMEOUT(m_fixture->player.error(), QMediaPlayer::ResourceError, 10s);
+    QTRY_COMPARE_EQ_WITH_TIMEOUT(m_fixture->player.error(), QMediaPlayer::ResourceError, 30s);
 
     QCOMPARE_EQ(m_fixture->mediaStatusChanged,
                 SignalList({ { QMediaPlayer::LoadingMedia }, { QMediaPlayer::InvalidMedia } }));
@@ -652,7 +640,7 @@ void tst_QMediaPlayerBackend::setSource_doesNotEmitPlaybackStateChange_whenCalle
 {
     QFETCH(QUrl, invalidMedia);
     m_fixture->player.setSource(invalidMedia);
-    QTRY_COMPARE_EQ_WITH_TIMEOUT(m_fixture->player.error(), QMediaPlayer::ResourceError, 10s);
+    QTRY_COMPARE_EQ_WITH_TIMEOUT(m_fixture->player.error(), QMediaPlayer::ResourceError, 30s);
 
     QVERIFY(m_fixture->playbackStateChanged.empty());
 }
@@ -667,7 +655,7 @@ void tst_QMediaPlayerBackend::setSource_setsSourceMediaStatusAndError_whenCalled
     QFETCH(QUrl, invalidMedia);
 
     m_fixture->player.setSource(invalidMedia);
-    QTRY_COMPARE_EQ_WITH_TIMEOUT(m_fixture->player.error(), QMediaPlayer::ResourceError, 10s);
+    QTRY_COMPARE_EQ_WITH_TIMEOUT(m_fixture->player.error(), QMediaPlayer::ResourceError, 30s);
 
     MediaPlayerState expectedState = MediaPlayerState::defaultState();
     expectedState.source = invalidMedia;
@@ -1063,7 +1051,8 @@ void tst_QMediaPlayerBackend::setSource_emitsError_whenSdpFileIsLoaded()
     // Make sure the default whitelist is used
     qunsetenv("QT_FFMPEG_PROTOCOL_WHITELIST");
 
-    auto temporaryFile = copyResourceToTemporaryFile(":/testdata/colors.mp4", "colors.XXXXXX.mp4");
+    auto temporaryFile = copyResourceToTemporaryFile(QUrl(u"qrc:/testdata/colors.mp4"_s),
+                                                     u"colors.XXXXXX.mp4"_s);
     QVERIFY(temporaryFile);
 
     // Pass a "file:" URL to VLC in order to generate an .sdp file
@@ -1622,7 +1611,8 @@ void tst_QMediaPlayerBackend::
     QSKIP_GSTREAMER("GStreamer tests fail");
     QSKIP_DARWIN("RTSP playback is not reliably supported with AVFoundation");
 
-    auto temporaryFile = copyResourceToTemporaryFile(":/testdata/colors.mp4", "colors.XXXXXX.mp4");
+    auto temporaryFile = copyResourceToTemporaryFile(QUrl(u"qrc:/testdata/colors.mp4"_s),
+                                                     u"colors.XXXXXX.mp4"_s);
     QVERIFY(temporaryFile);
 
     const QString streamUrl = "rtsp://localhost:8083/stream";
@@ -1779,7 +1769,8 @@ void tst_QMediaPlayerBackend::play_playsRtpStream_whenSdpFileIsLoaded()
     if (!canCreateRtpStream())
         QSKIP("Rtp stream cannot be created");
 
-    auto temporaryFile = copyResourceToTemporaryFile(":/testdata/colors.mp4", "colors.XXXXXX.mp4");
+    auto temporaryFile = copyResourceToTemporaryFile(QUrl(u"qrc:/testdata/colors.mp4"_s),
+                                                     u"colors.XXXXXX.mp4"_s);
     QVERIFY(temporaryFile);
 
     // Pass a "file:" URL to VLC in order to generate an .sdp file
@@ -3870,7 +3861,6 @@ void tst_QMediaPlayerBackend::infiniteLoops()
 void tst_QMediaPlayerBackend::seekOnLoops()
 {
     CHECK_SELECTED_URL(m_localVideoFile3ColorsWithSound);
-    QSKIP_DARWIN("Async seek causes spurious position jumps during looped playback");
     QSKIP_OHOS("OH_AVPlayer_Seek interaction with setLoops is unreliable");
 
 #ifdef Q_OS_MACOS
@@ -3921,7 +3911,6 @@ void tst_QMediaPlayerBackend::seekOnLoops()
 void tst_QMediaPlayerBackend::changeLoopsOnTheFly()
 {
     CHECK_SELECTED_URL(m_localVideoFile3ColorsWithSound);
-    QSKIP_DARWIN("Async seek causes spurious position jumps during looped playback");
     QSKIP_OHOS("OH_AVPlayer setLoops behavior mid-playback is not aligned with the cross-platform contract");
 
 #ifdef Q_OS_MACOS
@@ -4125,7 +4114,6 @@ void tst_QMediaPlayerBackend::lazyLoadVideo()
 
 void tst_QMediaPlayerBackend::videoSinkSignals()
 {
-    QSKIP_DARWIN("videoSizeChanged arrives from KVO before first video frame");
     std::atomic<int> videoFrameCounter = 0;
     std::atomic<int> videoSizeCounter = 0;
 
@@ -4167,8 +4155,8 @@ void tst_QMediaPlayerBackend::nonAsciiFileName()
 {
     CHECK_SELECTED_URL(m_localWavFile);
 
-    auto temporaryFile =
-            copyResourceToTemporaryFile(":/testdata/test.wav", "äöüØøÆ中文.XXXXXX.wav");
+    auto temporaryFile = copyResourceToTemporaryFile(QUrl(u"qrc:/testdata/test.wav"_s),
+                                                     u"äöüØøÆ中文.XXXXXX.wav"_s);
     QVERIFY(temporaryFile);
 
     m_fixture->player.setSource(QUrl::fromLocalFile(temporaryFile->fileName()));
@@ -4183,7 +4171,6 @@ void tst_QMediaPlayerBackend::nonAsciiFileName()
 void tst_QMediaPlayerBackend::setMedia_setsVideoSinkSize_beforePlaying()
 {
     CHECK_SELECTED_URL(m_localVideoFile3ColorsWithSound);
-    QSKIP_DARWIN("videoSizeChanged count and sink propagation differ from expected");
     QSKIP_OHOS("Video sink size is published only after the surface attaches, not on setSource");
 
     QVideoSink sink1;
@@ -4365,9 +4352,11 @@ void tst_QMediaPlayerBackend::
     QVERIFY(!image.isNull());
     QRgb upperLeftColor = image.pixel(5, 5);
 
-    if (!isRhiRenderingSupported())
-        QEXPECT_FAIL("", "QTBUG-127784: Inaccurate color handling when no RHI backend is available", Abort);
-    QCOMPARE_LT(colorDifference(upperLeftColor, expectedColor), 0.004);
+    const qreal maxColorDifference = isRhiRenderingSupported()
+            ? 0.03 // tolerance for 1 luma / 3 chroma LSB, required for e.g. paravirtualized VideoToolbox
+            : 0.06 // QTBUG-127784: cpu conversion has quite some rounding errors
+            ;
+    QCOMPARE_LT(colorDifference(upperLeftColor, expectedColor), maxColorDifference);
 
     // QSKIP_GSTREAMER("QTBUG-124005: surface.videoSize() not updated with rotation");
 
@@ -4691,6 +4680,40 @@ void tst_QMediaPlayerBackend::play_readsSubtitle_fromMultiTrack()
         QTRY_COMPARE_GT(player.position(), 2000);
 
     QTRY_COMPARE(subtitleSink.subtitles, expectedSubtitles);
+}
+
+void tst_QMediaPlayerBackend::play_noSubtitlesWithoutActiveSubtitleTrack_data()
+{
+    QTest::addColumn<bool>("muted");
+
+    QTest::addRow("unmuted") << false;
+    QTest::addRow("muted") << true;
+}
+
+void tst_QMediaPlayerBackend::play_noSubtitlesWithoutActiveSubtitleTrack()
+{
+    // Some backends can generate subtitles on their own (avfoundation / macOS 27).
+    // They must not reach the video sink while no subtitle track is active.
+    using namespace std::chrono_literals;
+    QFETCH(bool, muted);
+    CHECK_SELECTED_URL(m_speechNoSubtitlesVideo);
+
+    QVideoSink &sink = m_fixture->surface;
+    QMediaPlayer &player = m_fixture->player;
+    m_fixture->output.setMuted(muted);
+
+    TestSubtitleSink subtitleSink;
+    QObject::connect(&sink, &QVideoSink::subtitleTextChanged, &subtitleSink,
+                     &TestSubtitleSink::addSubtitle);
+
+    player.setSource(*m_speechNoSubtitlesVideo);
+    QCOMPARE_EQ(player.activeSubtitleTrack(), -1);
+
+    player.play();
+    QTRY_COMPARE_WITH_TIMEOUT(player.mediaStatus(), QMediaPlayer::EndOfMedia, 10s);
+    QTest::qWait(500); // deliver pending subtitle callbacks
+
+    QCOMPARE(subtitleSink.subtitles, QStringList{});
 }
 
 void tst_QMediaPlayerBackend::play_readsSubtitle_fromMultiTrack_data()

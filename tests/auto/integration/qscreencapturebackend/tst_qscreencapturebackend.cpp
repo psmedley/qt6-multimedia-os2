@@ -14,14 +14,17 @@
 #include <QtMultimedia/private/qavfhelpers_p.h>
 #endif
 
+#include <QtMultimediaTestLib/private/framegrabber_p.h>
 #include <QtMultimediaTestLib/private/mediabackendutils_p.h>
 #include <QtMultimediaTestLib/private/qintegrationtestbase_p.h>
+#include <QtMultimediaTestLib/private/surfacecapturetestutils_p.h>
 #include <QtMultimediaTestLib/private/testvideosink_p.h>
 
 #include <QtTest/qsignalspy.h>
 #include <QtTest/qtest.h>
 
 #include <chrono>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -36,6 +39,21 @@ Q_DECLARE_JNI_CLASS(Insets, "android/graphics/Insets")
 #endif
 
 using namespace Qt::StringLiterals;
+
+using QtMultimediaTest::FrameGrabber;
+using QtMultimediaTest::VideoFrameInfo;
+
+namespace {
+
+// Lets the grabber track stream boundaries, and stop waiting if the capture fails.
+void connectGrabber(QScreenCapture &capture, FrameGrabber &grabber)
+{
+    QObject::connect(
+        &capture, &QScreenCapture::activeChanged, &grabber, &FrameGrabber::onCaptureActiveChanged);
+    QObject::connect(&capture, &QScreenCapture::errorOccurred, &grabber, &FrameGrabber::stop);
+}
+
+} // namespace
 
 using namespace std::chrono_literals;
 
@@ -145,6 +163,8 @@ private:
     unsigned m_animationTick = 0;
 };
 
+using namespace QtMultimediaTest;
+
 class tst_QScreenCaptureBackend : public QIntegrationTestBase
 {
     Q_OBJECT
@@ -166,6 +186,8 @@ private slots:
 
     void setActive_startsStreamWithValidFrame_data();
     void setActive_startsStreamWithValidFrame();
+    void capturedFrame_hasExpectedSize_data();
+    void capturedFrame_hasExpectedSize();
     void setActive_startsAndStopsCapture();
     void setActive_isNoOp_whenStoppingCaptureThatNeverStarted();
     void setActive_isNoOp_whenAlreadyActive();
@@ -173,6 +195,7 @@ private slots:
     void setActive_restartsScreenCapture_whenStartedAgainAfterStop();
     void setFrameRate_updatesPropertyAndEmitsSignal();
     void setFrameRate_emitsFramesAtCorrectRate();
+    void portalSessionClosed_doesNotWarnAboutGrabbingThreadTimer();
 
     void setScreen_selectsScreen_whenCalledWithWidgetsScreen();
     void constructor_selectsPrimaryScreenAsDefault();
@@ -188,7 +211,8 @@ void tst_QScreenCaptureBackend::capture(QTestWidget &widget, const QPoint &drawi
                                         std::function<void(QScreenCapture &)> scModifier)
 {
     TestVideoSink sink;
-    QScreenCapture sc;
+    const std::unique_ptr<QScreenCapture> screenCapture = QtMultimediaTest::makeScreenCapture();
+    QScreenCapture &sc = *screenCapture;
 
     QSignalSpy errorsSpy(&sc, &QScreenCapture::errorOccurred);
 
@@ -252,7 +276,8 @@ void tst_QScreenCaptureBackend::removeWhileCapture(
     std::function<void(QScreenCapture &)> scModifier, std::function<void()> deleter)
 {
     QVideoSink sink;
-    QScreenCapture sc;
+    const std::unique_ptr<QScreenCapture> screenCapture = QtMultimediaTest::makeScreenCapture();
+    QScreenCapture &sc = *screenCapture;
 
     QSignalSpy errorsSpy(&sc, &QScreenCapture::errorOccurred);
 
@@ -350,6 +375,11 @@ void tst_QScreenCaptureBackend::initTestCase()
         QSKIP("Skip on wayland; to be fixed");
 #endif
 
+    // The offscreen platform plugin never shows windows on the native desktop, so the
+    // capture backends cannot capture any of the test content.
+    if (QGuiApplication::platformName() == u"offscreen"_s)
+        QSKIP("Screen capturing does not work with the offscreen platform plugin");
+
     if (!QApplication::primaryScreen())
         QSKIP("No screens found");
 
@@ -373,26 +403,30 @@ void tst_QScreenCaptureBackend::initTestCase()
 
 void tst_QScreenCaptureBackend::isActive_returnsFalse_whenNotStarted()
 {
-    QScreenCapture capture;
+    const std::unique_ptr<QScreenCapture> screenCapture = QtMultimediaTest::makeScreenCapture();
+    QScreenCapture &capture = *screenCapture;
     QVERIFY(!capture.isActive());
 }
 
 void tst_QScreenCaptureBackend::screen_isNull_whenNotSet()
 {
-    QScreenCapture capture;
+    const std::unique_ptr<QScreenCapture> screenCapture = QtMultimediaTest::makeScreenCapture();
+    QScreenCapture &capture = *screenCapture;
     QCOMPARE(capture.screen(), nullptr);
 }
 
 void tst_QScreenCaptureBackend::error_isNoError_whenNotStarted()
 {
-    QScreenCapture capture;
+    const std::unique_ptr<QScreenCapture> screenCapture = QtMultimediaTest::makeScreenCapture();
+    QScreenCapture &capture = *screenCapture;
     QCOMPARE(capture.error(), QScreenCapture::Error::NoError);
     QCOMPARE(capture.errorString(), "");
 }
 
 void tst_QScreenCaptureBackend::screenCapture_returnsSession_whenAddedToSession()
 {
-    QScreenCapture capture;
+    const std::unique_ptr<QScreenCapture> screenCapture = QtMultimediaTest::makeScreenCapture();
+    QScreenCapture &capture = *screenCapture;
     QCOMPARE(capture.captureSession(), nullptr);
 
     QMediaCaptureSession session;
@@ -419,14 +453,16 @@ void tst_QScreenCaptureBackend::setActive_startsStreamWithValidFrame()
 {
     QFETCH(QScreen *, screen);
 
-    TestVideoSink sink;
-    QScreenCapture sc;
+    FrameGrabber grabber;
+    const std::unique_ptr<QScreenCapture> screenCapture = QtMultimediaTest::makeScreenCapture();
+    QScreenCapture &sc = *screenCapture;
 
     QSignalSpy errorsSpy(&sc, &QScreenCapture::errorOccurred);
+    connectGrabber(sc, grabber);
 
     QMediaCaptureSession session;
     session.setScreenCapture(&sc);
-    session.setVideoSink(&sink);
+    session.setVideoSink(&grabber);
 
     sc.setScreen(screen);
     sc.setActive(true);
@@ -434,8 +470,61 @@ void tst_QScreenCaptureBackend::setActive_startsStreamWithValidFrame()
     QVERIFY(sc.isActive());
 
     // The first frame may be delayed due to backend initialization, so wait for it.
-    const QVideoFrame firstFrame = sink.waitForFrame();
-    QVERIFY(firstFrame.isValid());
+    QVERIFY(grabber.tryWaitForFirstFrameInfo());
+
+    QCOMPARE(errorsSpy.size(), 0);
+}
+
+void tst_QScreenCaptureBackend::capturedFrame_hasExpectedSize_data()
+{
+    QTest::addColumn<QScreen *>("screen");
+
+    const auto screens = QApplication::screens();
+    for (qsizetype i = 0; i < screens.size(); ++i) {
+        QByteArray rowName = u"QScreen #%1 - %2"_s
+            .arg(i)
+            .arg(screens[i]->name())
+            .toUtf8();
+        QTest::newRow(rowName.constData()) << screens[i];
+    }
+}
+
+void tst_QScreenCaptureBackend::capturedFrame_hasExpectedSize()
+{
+    QFETCH(QScreen *, screen);
+
+    FrameGrabber grabber;
+    const std::unique_ptr<QScreenCapture> screenCapture = QtMultimediaTest::makeScreenCapture();
+    QScreenCapture &sc = *screenCapture;
+
+    QSignalSpy errorsSpy(&sc, &QScreenCapture::errorOccurred);
+    connectGrabber(sc, grabber);
+
+    QMediaCaptureSession session;
+    session.setScreenCapture(&sc);
+    session.setVideoSink(&grabber);
+
+    sc.setScreen(screen);
+    sc.setActive(true);
+    QVERIFY(sc.isActive());
+
+    // The captured frame is delivered in physical pixels, so scale the screen's
+    // logical size by its device pixel ratio to get the expected frame size.
+    const QSize expectedSize = (QSizeF(screen->size()) * screen->devicePixelRatio()).toSize();
+
+    const std::optional<VideoFrameInfo> firstFrame = grabber.tryWaitForFirstFrameInfo();
+    QVERIFY2(firstFrame, "Did not receive a frame from the screen capture");
+
+    const QSize actualSize = firstFrame->size;
+    QVERIFY2(
+        actualSize == expectedSize,
+        qPrintable(
+            u"First captured frame for screen '%1' was %2x%3, but expected %4x%5"_s
+            .arg(screen->name())
+            .arg(actualSize.width())
+            .arg(actualSize.height())
+            .arg(expectedSize.width())
+            .arg(expectedSize.height())));
 
     QCOMPARE(errorsSpy.size(), 0);
 }
@@ -443,7 +532,8 @@ void tst_QScreenCaptureBackend::setActive_startsStreamWithValidFrame()
 void tst_QScreenCaptureBackend::setActive_startsAndStopsCapture()
 {
     TestVideoSink sink;
-    QScreenCapture sc;
+    const std::unique_ptr<QScreenCapture> screenCapture = QtMultimediaTest::makeScreenCapture();
+    QScreenCapture &sc = *screenCapture;
 
     QSignalSpy errorsSpy(&sc, &QScreenCapture::errorOccurred);
     QSignalSpy activeStateSpy(&sc, &QScreenCapture::activeChanged);
@@ -501,7 +591,8 @@ void tst_QScreenCaptureBackend::setActive_startsAndStopsCapture()
 
 void tst_QScreenCaptureBackend::setActive_isNoOp_whenStoppingCaptureThatNeverStarted()
 {
-    QScreenCapture capture;
+    const std::unique_ptr<QScreenCapture> screenCapture = QtMultimediaTest::makeScreenCapture();
+    QScreenCapture &capture = *screenCapture;
 
     QSignalSpy activeStateSpy(&capture, &QScreenCapture::activeChanged);
 
@@ -515,7 +606,8 @@ void tst_QScreenCaptureBackend::setActive_isNoOp_whenStoppingCaptureThatNeverSta
 
 void tst_QScreenCaptureBackend::setActive_isNoOp_whenAlreadyActive()
 {
-    QScreenCapture capture;
+    const std::unique_ptr<QScreenCapture> screenCapture = QtMultimediaTest::makeScreenCapture();
+    QScreenCapture &capture = *screenCapture;
 
     QSignalSpy errorsSpy(&capture, &QScreenCapture::errorOccurred);
     QSignalSpy activeStateSpy(&capture, &QScreenCapture::activeChanged);
@@ -556,21 +648,24 @@ void tst_QScreenCaptureBackend::setActive_restartsScreenCapture_whenStartedAgain
 
     constexpr int restartCount = 3;
 
-    TestVideoSink sink;
-    QScreenCapture sc;
+    FrameGrabber grabber;
+    const std::unique_ptr<QScreenCapture> screenCapture = QtMultimediaTest::makeScreenCapture();
+    QScreenCapture &sc = *screenCapture;
 
     QSignalSpy errorsSpy(&sc, &QScreenCapture::errorOccurred);
     QSignalSpy activeStateSpy(&sc, &QScreenCapture::activeChanged);
 
+    connectGrabber(sc, grabber);
+
     QMediaCaptureSession session;
     session.setScreenCapture(&sc);
-    session.setVideoSink(&sink);
+    session.setVideoSink(&grabber);
 
     sc.setScreen(screen);
     sc.setActive(true);
 
     // Ensure capture is actually running before stopping it
-    QVERIFY(sink.waitForFrame().isValid());
+    QVERIFY(grabber.tryWaitForFirstFrameInfo());
     QVERIFY(sc.isActive());
 
     for (int i = 0; i < restartCount; ++i) {
@@ -579,7 +674,7 @@ void tst_QScreenCaptureBackend::setActive_restartsScreenCapture_whenStartedAgain
 
         sc.setActive(true);
 
-        QVERIFY(sink.waitForFrame().isValid());
+        QVERIFY(grabber.tryWaitForFirstFrameInfo());
         QVERIFY(sc.isActive());
     }
 
@@ -590,7 +685,8 @@ void tst_QScreenCaptureBackend::setActive_restartsScreenCapture_whenStartedAgain
 
 void tst_QScreenCaptureBackend::setFrameRate_updatesPropertyAndEmitsSignal()
 {
-    QScreenCapture capture;
+    const std::unique_ptr<QScreenCapture> screenCapture = QtMultimediaTest::makeScreenCapture();
+    QScreenCapture &capture = *screenCapture;
 
     QSignalSpy errorsSpy(&capture, &QScreenCapture::errorOccurred);
     QSignalSpy frameRateSpy(&capture, &QScreenCapture::maximumFrameRateChanged);
@@ -632,12 +728,14 @@ void tst_QScreenCaptureBackend::setFrameRate_emitsFramesAtCorrectRate()
     widget->setAnimated(true);
     QVERIFY(QTest::qWaitForWindowExposed(widget.get()));
 
-    TestVideoSink sink;
-    QScreenCapture capture;
+    FrameGrabber grabber;
+    const std::unique_ptr<QScreenCapture> screenCapture = QtMultimediaTest::makeScreenCapture();
+    QScreenCapture &capture = *screenCapture;
+    connectGrabber(capture, grabber);
     capture.setScreen(widget->screen());
     QMediaCaptureSession session;
     session.setScreenCapture(&capture);
-    session.setVideoSink(&sink);
+    session.setVideoSink(&grabber);
 
     float newFrameRate = 1.f;
 
@@ -651,12 +749,58 @@ void tst_QScreenCaptureBackend::setFrameRate_emitsFramesAtCorrectRate()
         slopFactor = 0.2;
 
     // Check framerate is roughly 1fps
-    auto durationBetweenFrames = sink.durationBetweenFrames(3);
+    std::optional<std::chrono::milliseconds> durationBetweenFrames =
+        grabber.durationBetweenFrames(3, newFrameRate);
     QVERIFY2(
-        durationBetweenFrames > 0ms,
+        durationBetweenFrames.has_value(),
         "Did not receive enough QVideoFrames to measure framerate");
-    const qreal actualFps = 1000.0 / durationBetweenFrames.count();
+    const qreal actualFps = 1000.0 / durationBetweenFrames->count();
     QCOMPARE_LT(actualFps, newFrameRate * (1 + slopFactor));
+}
+
+void tst_QScreenCaptureBackend::portalSessionClosed_doesNotWarnAboutGrabbingThreadTimer()
+{
+#ifdef QT_MM_HAVE_FAKE_XDG_PORTAL
+    if (!usingFakePortal())
+        QSKIP("Requires the fake ScreenCast portal");
+
+    // The fixture's re-exec pins QT_SCREEN_CAPTURE_BACKEND to pipewire, so a
+    // portal session always exists here. Other backends report their errors
+    // from the grabbing thread itself and cannot produce these warnings.
+
+    // Only the grabbing thread may touch its polling timer. Fail if reporting
+    // the portal error from the main thread reaches across threads; every
+    // other warning (session teardown, device enumeration) passes through.
+    QTest::failOnWarning(QRegularExpression(u".*another thread.*"_s));
+
+    TestVideoSink sink;
+    const std::unique_ptr<QScreenCapture> screenCapture = QtMultimediaTestLib::makeScreenCapture();
+    QScreenCapture &sc = *screenCapture;
+
+    QSignalSpy errorsSpy(&sc, &QScreenCapture::errorOccurred);
+
+    QMediaCaptureSession session;
+    session.setScreenCapture(&sc);
+    session.setVideoSink(&sink);
+
+    sc.setActive(true);
+
+    // Frames flowing proves the grabbing thread and its timer are up.
+    QVERIFY(sink.waitForFrame().isValid());
+
+    auto closed = m_fakePortal.closeSessions();
+    QVERIFY2(closed,
+             qPrintable(u"Could not close the fake portal session: "_s
+                        + (closed ? QString() : closed.error())));
+
+    QVERIFY(errorsSpy.wait(10000));
+    QCOMPARE(errorsSpy.size(), 1);
+
+    sc.setActive(false);
+    QVERIFY(!sc.isActive());
+#else
+    QSKIP("Requires the fake ScreenCast portal");
+#endif
 }
 
 void tst_QScreenCaptureBackend::setScreen_selectsScreen_whenCalledWithWidgetsScreen()
@@ -717,7 +861,8 @@ void tst_QScreenCaptureBackend::capture_capturesToFile_whenConnectedToMediaRecor
             QRect{ 200, 100, 430, 351 });
     widget->setColors(QColor(0, 0, 0xFF), QColor(0, 0, 0xFF));
 
-    QScreenCapture sc;
+    const std::unique_ptr<QScreenCapture> screenCapture = QtMultimediaTest::makeScreenCapture();
+    QScreenCapture &sc = *screenCapture;
     QSignalSpy errorsSpy(&sc, &QScreenCapture::errorOccurred);
     QMediaCaptureSession session;
     QMediaRecorder recorder;

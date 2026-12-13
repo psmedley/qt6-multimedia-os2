@@ -94,7 +94,7 @@ qt_internal_add_module(Multimedia
         qtaggedtime_p.h
         recording/qmediacapturesession.cpp recording/qmediacapturesession.h recording/qmediacapturesession_p.h
         recording/qmediarecorder.cpp recording/qmediarecorder.h recording/qmediarecorder_p.h
-        recording/qscreencapture.cpp recording/qscreencapture.h
+        recording/qscreencapture.cpp recording/qscreencapture.h recording/qscreencapture_p.h
         recording/qwindowcapture.cpp recording/qwindowcapture.h recording/qwindowcapture_p.h
         recording/qcapturablewindow.cpp recording/qcapturablewindow.h recording/qcapturablewindow_p.h
         recording/qvideoframeinput.cpp recording/qvideoframeinput.h
@@ -107,7 +107,7 @@ qt_internal_add_module(Multimedia
         video/qhwvideobuffer.cpp video/qhwvideobuffer_p.h
         video/qimagevideobuffer.cpp video/qimagevideobuffer_p.h
         video/qmemoryvideobuffer.cpp video/qmemoryvideobuffer_p.h
-        video/qmultimedia_drm_support_p.h
+        video/qmultimedia_drm_support.cpp video/qmultimedia_drm_support_p.h
         video/qtvideo.cpp video/qtvideo.h
         video/qvideoframe.cpp video/qvideoframe.h video/qvideoframe_p.h
         video/qvideoframeconversionhelper.cpp video/qvideoframeconversionhelper_p.h
@@ -138,7 +138,6 @@ qt_internal_add_module(Multimedia
         Qt::GuiPrivate
     NO_PCH_SOURCES
         compat/removed_api.cpp
-    OS2_SHORT_NAME Qt6Multm
     ${spi_headers_arg}
 )
 
@@ -168,12 +167,44 @@ qt_internal_extend_target(Multimedia CONDITION QT_FEATURE_network
         Qt::Network
 )
 
-qt_internal_extend_target(Multimedia CONDITION QT_FEATURE_linux_dmabuf
+qt_internal_extend_target(Multimedia CONDITION QT_FEATURE_egl
     SOURCES
-        video/qdmabuftextureimporter.cpp video/qdmabuftextureimporter_p.h
-        video/qdmabufvideobuffer.cpp video/qdmabufvideobuffer_p.h
+        video/qeglimagefunctions.cpp video/qeglimagefunctions_p.h
     LIBRARIES
         EGL::EGL
+)
+
+qt_internal_extend_target(Multimedia CONDITION QT_FEATURE_linux_dmabuf
+    SOURCES
+        video/qdmabufvideobuffer.cpp video/qdmabufvideobuffer_p.h
+)
+
+qt_internal_extend_target(Multimedia
+    CONDITION
+        QT_FEATURE_linux_dmabuf AND QT_FEATURE_opengl AND QT_FEATURE_egl
+    SOURCES
+        video/qdmabuftextureimporter.cpp video/qdmabuftextureimporter_p.h
+    LIBRARIES
+        EGL::EGL
+)
+
+qt_internal_extend_target(Multimedia CONDITION QT_FEATURE_vaapi
+    SOURCES
+        video/qmultimedia_va_support.cpp video/qmultimedia_va_support_p.h
+    LIBRARIES
+        VAAPI::VAAPI
+)
+
+qt_internal_extend_target(Multimedia CONDITION QT_FEATURE_vulkan
+    SOURCES
+        video/qmultimedia_vulkan_support.cpp video/qmultimedia_vulkan_support_p.h
+)
+
+qt_internal_extend_target(Multimedia
+    CONDITION
+        QT_FEATURE_opengl
+    SOURCES
+        video/qmultimedia_gl_support.cpp video/qmultimedia_gl_support_p.h
 )
 
 qt_internal_extend_target(Multimedia
@@ -211,26 +242,6 @@ qt_internal_extend_target(Multimedia CONDITION QT_FEATURE_alsa
         ALSA::ALSA
 )
 
-qt_internal_extend_target(Multimedia CONDITION QT_FEATURE_os2audio
-    SOURCES
-        os2/qos2audioringbuffer_p.h
-        os2/qos2audiostream.cpp os2/qos2audiostream_p.h
-        os2/qos2dartstream.cpp os2/qos2dartstream_p.h
-        os2/qos2audiodevice.cpp os2/qos2audiodevice_p.h
-        os2/qos2audiodevices.cpp os2/qos2audiodevices_p.h
-        os2/qos2audiosink.cpp os2/qos2audiosink_p.h
-        os2/qos2audiosource.cpp os2/qos2audiosource_p.h
-    LIBRARIES
-        mmpm2
-)
-
-qt_internal_extend_target(Multimedia CONDITION QT_FEATURE_os2kai
-    SOURCES
-        os2/qos2kaistream.cpp os2/qos2kaistream_p.h
-    LIBRARIES
-        KAI::KAI
-)
-
 if (QT_FEATURE_pipewire)
     qt_internal_extend_target(Multimedia
         SYSTEM_INCLUDE_DIRECTORIES
@@ -266,14 +277,20 @@ if (QT_FEATURE_pipewire)
         )
     endif()
 
+    if (QT_FEATURE_dbus AND QT_FEATURE_pipewire)
+        qt_internal_extend_target(Multimedia
+            SOURCES
+                pipewire/qpipewire_portal.cpp pipewire/qpipewire_portal_p.h
+            LIBRARIES
+                Qt::DBus
+        )
+    endif()
 
     if (QT_FEATURE_pipewire_screencapture)
         qt_internal_extend_target(Multimedia
             SOURCES
                 pipewire/qpipewire_screencapture.cpp       pipewire/qpipewire_screencapture_p.h
                 pipewire/qpipewire_screencapturehelper.cpp pipewire/qpipewire_screencapturehelper_p.h
-            LIBRARIES
-                Qt::DBus
         )
     endif()
 
@@ -369,7 +386,7 @@ qt_internal_extend_target(Multimedia CONDITION APPLE
 )
 
 
-qt_internal_extend_target(Multimedia CONDITION UNIX OR OS2
+qt_internal_extend_target(Multimedia CONDITION UNIX
     SOURCES
         support/qautoresetevent_pipe_p.h support/qautoresetevent_pipe.cpp
 )
@@ -466,6 +483,9 @@ qt_internal_extend_target(Multimedia CONDITION WIN32
         windows/qwindowsmultimediautils.cpp windows/qwindowsmultimediautils_p.h
         windows/qwindowsresampler.cpp windows/qwindowsresampler_p.h
         windows/qwindowsvideodevices.cpp windows/qwindowsvideodevices_p.h
+        windows/qwindowsd3d11texturebridge.cpp windows/qwindowsd3d11texturebridge_p.h
+        windows/qwindowsd3d11rhitextureimporter.cpp windows/qwindowsd3d11rhitextureimporter_p.h
+        windows/qwindowsd3d11texturereadback.cpp windows/qwindowsd3d11texturereadback_p.h
         windows/qwmf_support.cpp windows/qwmf_support_p.h
     LIBRARIES
         avrt

@@ -46,6 +46,14 @@ static QtAudio::State sinkStateToEngineState(QtAudio::State state)
 QRtAudioEngine::QRtAudioEngine(const QAudioDevice &device, const QAudioFormat &format,
                                std::optional<AudioEndpointRole> role,
                                std::optional<NativePeriodFrames> nativePeriodFrames)
+    : QRtAudioEngine{ MoveToApplicationThread::No, device, format, role, nativePeriodFrames }
+{
+}
+
+QRtAudioEngine::QRtAudioEngine(MoveToApplicationThread moveToApplicationThread,
+                               const QAudioDevice &device, const QAudioFormat &format,
+                               std::optional<AudioEndpointRole> role,
+                               std::optional<NativePeriodFrames> nativePeriodFrames)
     : m_sink{
           device,
           format,
@@ -58,7 +66,7 @@ QRtAudioEngine::QRtAudioEngine(const QAudioDevice &device, const QAudioFormat &f
         runNonRtNotifications();
     });
 
-    if (!QThread::isMainThread()) {
+    if (moveToApplicationThread == MoveToApplicationThread::Yes && !QThread::isMainThread()) {
         QThread *appThread = qApp->thread();
         moveToThread(appThread);
         m_sink.moveToThread(appThread);
@@ -75,22 +83,24 @@ QRtAudioEngine::QRtAudioEngine(const QAudioDevice &device, const QAudioFormat &f
             m_pendingCommandsTimer.stop();
     });
 
-    QPlatformAudioSink *platformSink = QPlatformAudioSink::get(m_sink);
+    QMetaObject::invokeMethod(this, [this, role, nativePeriodFrames] {
+        QPlatformAudioSink *platformSink = QPlatformAudioSink::get(m_sink);
 
-    if (role)
-        platformSink->setRole(*role);
-    if (nativePeriodFrames)
-        platformSink->setNativePeriodFrames(*nativePeriodFrames);
+        if (role)
+            platformSink->setRole(*role);
+        if (nativePeriodFrames)
+            platformSink->setNativePeriodFrames(*nativePeriodFrames);
 
-    m_sink.start([this](QSpan<float> outputBuffer) {
-        audioCallback(outputBuffer);
-    });
+        m_sink.start([this](QSpan<float> outputBuffer) {
+            audioCallback(outputBuffer);
+        });
 
-    // we start suspended
-    m_sink.suspend();
+        // we start suspended
+        m_sink.suspend();
 
-    QObject::connect(&m_sink, &QAudioSink::stateChanged, this, [&](QtAudio::State state) {
-        emit stateChanged(sinkStateToEngineState(state));
+        QObject::connect(&m_sink, &QAudioSink::stateChanged, this, [&](QtAudio::State state) {
+            Q_EMIT stateChanged(sinkStateToEngineState(state));
+        });
     });
 }
 
@@ -112,8 +122,11 @@ void QRtAudioEngine::play(SharedVoice voice)
     // TODO: where do we expect reampling to happen?
     Q_ASSERT(voice->format() == m_sink.format());
 
-    if (m_voices.empty())
-        m_sink.resume();
+    if (m_voices.empty()) {
+        QMetaObject::invokeMethod(this, [this] {
+            m_sink.resume();
+        });
+    }
 
     m_voices.insert(voice);
 
@@ -309,7 +322,7 @@ void QRtAudioEngine::runNonRtNotifications()
 
     // emit voiceFinished outside of the lock
     for (VoiceId voiceId : finishedVoices)
-        emit voiceFinished(voiceId);
+        Q_EMIT voiceFinished(voiceId);
 }
 
 void QRtAudioEngine::runNonRtNotification(StopNotification notification)

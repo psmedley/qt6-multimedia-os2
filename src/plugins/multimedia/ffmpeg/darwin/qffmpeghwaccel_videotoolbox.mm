@@ -59,6 +59,12 @@ public:
 };
 }
 
+std::shared_ptr<VideoToolBoxTextureConverter> VideoToolBoxTextureConverter::create(QRhi *rhi)
+{
+    auto ret = std::shared_ptr<VideoToolBoxTextureConverter>(new VideoToolBoxTextureConverter(rhi));
+    return ret->rhi ? ret : nullptr;
+}
+
 VideoToolBoxTextureConverter::VideoToolBoxTextureConverter(QRhi *targetRhi)
     : TextureConverterBackend(targetRhi)
 {
@@ -205,7 +211,7 @@ VideoToolBoxTextureConverter::createTextureHandles(AVFrame *frame,
     textureHandles->rhi = rhi;
 
     auto *textureDescription = QVideoTextureHelper::textureDescription(pixelFormat);
-    int bufferPlanes = CVPixelBufferGetPlaneCount(textureHandles->m_buffer.get());
+    const int bufferPlanes = textureDescription->nplanes;
 
     if (rhi->backend() == QRhi::Metal) {
         // First check that all planes have pixel-formats that we can handle,

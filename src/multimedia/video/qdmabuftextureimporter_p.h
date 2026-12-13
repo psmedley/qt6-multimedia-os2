@@ -18,12 +18,15 @@
 
 #include <QtMultimedia/qvideoframeformat.h>
 #include <QtMultimedia/private/qmultimedia_drm_support_p.h>
+#include <QtMultimedia/private/qmultimedia_gl_support_p.h>
 #include <QtMultimedia/private/qtmultimediaglobal_p.h>
 
 #include <QtGui/qopenglfunctions.h>
 
 #include <QtCore/qsize.h>
 #include <QtCore/private/qexpected_p.h>
+
+#include <EGL/egl.h>
 
 #include <array>
 #include <memory>
@@ -36,30 +39,6 @@ class QRhi;
 class QOpenGLContext;
 
 namespace QtMultimediaPrivate {
-
-struct DmaBufPlane
-{
-    int fd = -1;
-    uint32_t offset = 0;
-    uint32_t pitch = 0;
-    DRMFormat drmFormat = DRMFormat::RGBA8888;
-    uint64_t modifier = DmaBufFormatModifierInvalid;
-};
-
-class Q_MULTIMEDIA_EXPORT QEglImageFunctions
-{
-    QEglImageFunctions();
-
-public:
-    static const QEglImageFunctions &instance();
-
-    bool isValid() const;
-
-    void glEGLImageTargetTexture2DOES(GLenum, GLeglImageOES) const;
-
-private:
-    PFNGLEGLIMAGETARGETTEXTURE2DOESPROC m_glEGLImageTargetTexture2DOES = nullptr;
-};
 
 class Q_MULTIMEDIA_EXPORT DmaBufEglContext
 {
@@ -81,20 +60,17 @@ private:
 class Q_MULTIMEDIA_EXPORT DmaBufTextureHandles final : public QVideoFrameTexturesHandles
 {
 public:
-    DmaBufTextureHandles(QRhi &rhi, QOpenGLContext *glContext, int nPlanes,
-                         std::array<GLuint, 4> textures,
+    DmaBufTextureHandles(QRhi &rhi, std::array<GlTextureHandle, 4> textures,
                          std::shared_ptr<void> parentKeepAlive = {});
 
     ~DmaBufTextureHandles() override;
 
-    quint64 textureHandle(QRhi &, int plane) override { return m_textures[plane]; }
+    quint64 textureHandle(QRhi &, int plane) override { return m_textures[plane].get(); }
 
 private:
     const std::shared_ptr<void> m_parentKeepAlive; // keep the backend alive
     QRhi &m_rhi;
-    QOpenGLContext *const m_glContext;
-    const int m_nPlanes;
-    const std::array<GLuint, 4> m_textures;
+    const std::array<GlTextureHandle, 4> m_textures;
 };
 
 // Severity of a failure to import DMABUF planes as GL textures.

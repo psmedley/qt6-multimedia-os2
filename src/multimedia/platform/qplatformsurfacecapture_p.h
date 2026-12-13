@@ -20,7 +20,9 @@
 #include <QtMultimedia/qcapturablewindow.h>
 #include <QtGui/qscreen.h>
 #include <QtCore/qpointer.h>
+#include <QtCore/private/qexpected_p.h>
 
+#include <optional>
 #include <variant>
 
 QT_BEGIN_NAMESPACE
@@ -45,11 +47,30 @@ public:
 
     using Source = std::variant<ScreenSource, WindowSource>;
 
+    struct ErrorDetails
+    {
+        Error error = Error::InternalError;
+        // Description is user-facing. Emitted in errorOccurred.
+        QString description;
+    };
+    using SourceSwitchResult = q23::expected<void, ErrorDetails>;
+
     explicit QPlatformSurfaceCapture(Source initialSource);
 
+    // When capturing a Window, we should never include the drop shadow of that Window.
+    // Ideally, when configured with QCapturableWindow constructed from a QWindow,
+    // our output frames should always have sizes matching that QWindow.
+    //
+    // If the property ignoreCursor() is set to true, we should provide a hint for the backend
+    // to not capture the cursor if possible.
+    //
+    // This method must be implemented as blocking. If the function fails for some reason,
+    // the error property can not be set to NoError.
     void setActive(bool active) override;
     bool isActive() const override;
 
+    // Changes the source. If we are active, the new source is captured right away,
+    // see switchActiveSource(). If that fails, we go inactive and report the error.
     void setSource(Source source);
 
     template<typename Type>
@@ -70,12 +91,23 @@ public:
     // Applied on next stream start.
     [[nodiscard]] bool ignoreCursor() const;
 
-    void setIgnoreDropShadow(bool);
-    // Applied on next stream start.
-    [[nodiscard]] bool ignoreDropShadow() const;
-
 protected:
     virtual bool setActiveInternal(bool) = 0;
+
+    // Switches an active capture over to newSource, which is always of the same kind
+    // as the current source (window to window, or screen to screen).
+    //
+    // Presentation times must keep increasing across the switch.
+    //
+    // The implementatiom must not emit an end-of-stream frame when the switch occurs.
+    //
+    // This function blocks until the switch is complete. Preferably, no frames of
+    // the old source are emitted after it returns.
+    //
+    // If the switch fails, the implementation may tear its resources down immediately
+    // before returning.
+    [[nodiscard]] virtual std::optional<SourceSwitchResult>
+    switchActiveSource(const Source &newSource);
 
     bool checkScreenWithError(ScreenSource &screen);
 
@@ -94,10 +126,9 @@ private:
     Source m_source;
     bool m_active = false;
 
-    // While not part of public API, these settings tend to impact
+    // While not part of public API, this setting tends to impact
     // integration tests.
     bool m_ignoreCursor = false;
-    bool m_ignoreDropShadow = false;
 };
 
 QT_END_NAMESPACE

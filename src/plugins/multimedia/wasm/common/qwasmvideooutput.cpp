@@ -70,6 +70,10 @@ bool QWasmVideoOutput::isPlatformiOs()
     return false;
 }
 
+// The orientationchange callback is global and takes a raw this pointer,
+// so remember which output it currently belongs to.
+static QWasmVideoOutput *s_orientationCallbackOwner = nullptr;
+
 QWasmVideoOutput::QWasmVideoOutput(QObject *parent) : QObject{ parent }
 {
     m_hasVideoFrame = checkForVideoFrame();
@@ -100,18 +104,34 @@ QWasmVideoOutput::QWasmVideoOutput(QObject *parent) : QObject{ parent }
             });
 
             emscripten_set_orientationchange_callback(this,false, &QWasmVideoOutput::orientationchangeCallback);
+            s_orientationCallbackOwner = this;
         }
     }
 }
 
 QWasmVideoOutput::~QWasmVideoOutput()
 {
+    // The pending callback holds a raw pointer to this object.
+    if (m_animationFrameRequestId)
+        emscripten_cancel_animation_frame(m_animationFrameRequestId);
+
+    if (s_orientationCallbackOwner == this) {
+        emscripten_set_orientationchange_callback(nullptr, false, nullptr);
+        s_orientationCallbackOwner = nullptr;
+    }
+
     if (m_mediaInputStream) {
         if (m_streamStarted) {
             m_streamStarted = false;
             m_mediaInputStream->unregisterConsumer();
         }
         JsMediaInputStream::releaseInstance(m_cameraId);
+    }
+
+    // Otherwise the hidden element keeps playing after the player is gone.
+    if (!m_video.isUndefined() && !m_video.isNull()) {
+        m_video.call<void>("pause");
+        m_video.call<void>("remove");
     }
 }
 
@@ -194,9 +214,9 @@ void QWasmVideoOutput::playVideoElement()
             // attribute happens to say.
             if (errorName == "NotAllowedError"_L1) {
                 qCWarning(qWasmMediaVideoOutput) << "video.play() not allowed:" << errorMessage;
-                emit videoOutput->readyChanged(false);
-                emit videoOutput->stateChanged(QWasmMediaPlayer::Stopped);
-                emit videoOutput->errorOccured(QMediaPlayer::AccessDeniedError, errorString);
+                Q_EMIT videoOutput->readyChanged(false);
+                Q_EMIT videoOutput->stateChanged(QWasmMediaPlayer::Stopped);
+                Q_EMIT videoOutput->errorOccured(QMediaPlayer::AccessDeniedError, errorString);
                 return;
             }
 
@@ -211,9 +231,9 @@ void QWasmVideoOutput::playVideoElement()
 
             qCWarning(qWasmMediaVideoOutput) << "video.play() rejected:" << errorName
                                              << errorMessage;
-            emit videoOutput->readyChanged(false);
-            emit videoOutput->stateChanged(QWasmMediaPlayer::Stopped);
-            emit videoOutput->errorOccured(QMediaPlayer::ResourceError, errorString);
+            Q_EMIT videoOutput->readyChanged(false);
+            Q_EMIT videoOutput->stateChanged(QWasmMediaPlayer::Stopped);
+            Q_EMIT videoOutput->errorOccured(QMediaPlayer::ResourceError, errorString);
         }
     });
 }
@@ -223,7 +243,7 @@ void QWasmVideoOutput::start()
     if (m_video.isUndefined() || m_video.isNull()
         || !m_wasmSink) {
         // error
-        emit errorOccured(QMediaPlayer::ResourceError, QStringLiteral("video surface error"));
+        Q_EMIT errorOccured(QMediaPlayer::ResourceError, QStringLiteral("video surface error"));
         return;
     }
 
@@ -238,7 +258,7 @@ void QWasmVideoOutput::start()
     } break;
     case QWasmVideoOutput::SurfaceCapture: {
         playVideoElement();
-        emit readyChanged(true);
+        Q_EMIT readyChanged(true);
     } break;
     case QWasmVideoOutput::Camera: {
         {
@@ -259,7 +279,7 @@ void QWasmVideoOutput::start()
                     // srcObject would interrupt the in-flight play() and reject its
                     // promise with AbortError, so skip it when nothing changed.
                     if (m_video["srcObject"].equals(newStream)) {
-                        emit readyChanged(true);
+                        Q_EMIT readyChanged(true);
                         return;
                     }
                     m_video.set("srcObject", newStream);
@@ -267,19 +287,19 @@ void QWasmVideoOutput::start()
                     emscripten::val stream = m_video["srcObject"];
                     if (stream.isNull() || stream.isUndefined()) { // camera  device
                         qCDebug(qWasmMediaVideoOutput) << "srcObject ERROR";
-                        emit errorOccured(QMediaPlayer::ResourceError, QStringLiteral("video surface error"));
+                        Q_EMIT errorOccured(QMediaPlayer::ResourceError, QStringLiteral("video surface error"));
                         return;
                     } else {
                         emscripten::val videoTracks = stream.call<emscripten::val>("getVideoTracks");
                         if (videoTracks.isNull() || videoTracks.isUndefined()) {
                             qCDebug(qWasmMediaVideoOutput) << Q_FUNC_INFO << "videoTracks is null";
-                            emit errorOccured(QMediaPlayer::ResourceError,
+                            Q_EMIT errorOccured(QMediaPlayer::ResourceError,
                                               QStringLiteral("video surface error"));
                             return;
                         }
                         if (videoTracks["length"].as<int>() == 0) {
                             qCDebug(qWasmMediaVideoOutput) << Q_FUNC_INFO << "videoTracks count is 0";
-                            emit errorOccured(QMediaPlayer::ResourceError,
+                            Q_EMIT errorOccured(QMediaPlayer::ResourceError,
                                               QStringLiteral("video surface error"));
                             return;
                         }
@@ -295,7 +315,7 @@ void QWasmVideoOutput::start()
 
                     playVideoElement();
 
-                    emit readyChanged(true);
+                    Q_EMIT readyChanged(true);
 
                 });
         m_mediaInputStream->setUseAudio(false);
@@ -324,7 +344,7 @@ void QWasmVideoOutput::stop()
         return;
     qCWarning(qWasmMediaVideoOutput) << Q_FUNC_INFO << "mode=" << m_currentVideoMode;
     if (m_video.isUndefined() || m_video.isNull()) {
-        emit errorOccured(QMediaPlayer::ResourceError, QStringLiteral("Resource error"));
+        Q_EMIT errorOccured(QMediaPlayer::ResourceError, QStringLiteral("Resource error"));
         return;
     }
     m_isStopped = true;
@@ -360,7 +380,7 @@ void QWasmVideoOutput::pause()
 
     if (m_video.isUndefined() || m_video.isNull()) {
         // error
-        emit errorOccured(QMediaPlayer::ResourceError, QStringLiteral("video surface error"));
+        Q_EMIT errorOccured(QMediaPlayer::ResourceError, QStringLiteral("video surface error"));
         return;
     }
     m_isStopped = false;
@@ -471,11 +491,11 @@ void QWasmVideoOutput::setSource(QIODevice *stream)
 {
     if (stream->bytesAvailable() == 0) {
         qWarning() << "data not available";
-        emit errorOccured(QMediaPlayer::ResourceError, QStringLiteral("data not available"));
+        Q_EMIT errorOccured(QMediaPlayer::ResourceError, QStringLiteral("data not available"));
         return;
     }
     if (m_video.isUndefined() || m_video.isNull()) {
-        emit errorOccured(QMediaPlayer::ResourceError, QStringLiteral("video surface error"));
+        Q_EMIT errorOccured(QMediaPlayer::ResourceError, QStringLiteral("video surface error"));
         return;
     }
 
@@ -508,7 +528,7 @@ void QWasmVideoOutput::setMuted(bool muted)
 {
     if (m_video.isUndefined() || m_video.isNull()) {
         // error
-        emit errorOccured(QMediaPlayer::ResourceError, QStringLiteral("video surface error"));
+        Q_EMIT errorOccured(QMediaPlayer::ResourceError, QStringLiteral("video surface error"));
         return;
     }
     m_video.set("muted", muted);
@@ -547,7 +567,7 @@ bool QWasmVideoOutput::isVideoSeekable()
 {
     if (m_video.isUndefined() || m_video.isNull()) {
         // error
-        emit errorOccured(QMediaPlayer::ResourceError, QStringLiteral("video surface error"));
+        Q_EMIT errorOccured(QMediaPlayer::ResourceError, QStringLiteral("video surface error"));
         return false;
     }
 
@@ -597,10 +617,6 @@ void QWasmVideoOutput::createVideoElement(const std::string &id)
 
     m_video.call<void>("setAttribute", std::string("crossorigin"), originString);
     body.call<void>("appendChild", m_video);
-
-    // Create/add video source
-    document.call<emscripten::val>("createElement",
-                                   std::string("source")).set("src", m_source.toStdString());
 
     // Set position:absolute, which makes it possible to position the video
     // element using x,y. coordinates, relative to its parent (the page's <body>
@@ -1088,12 +1104,18 @@ void QWasmVideoOutput::videoFrameCallback(void *context)
             emscripten::val::global("Uint8Array").new_(frameBytesAllocationSize);
     QWasmVideoOutput *wasmVideoOutput =
             reinterpret_cast<QWasmVideoOutput*>(videoElement["data-qvideocontext"].as<quintptr>());
+    // copyTo resolves asynchronously, the output may be gone by then.
+    QPointer<QWasmVideoOutput> videoOutputGuard = this;
 
     qstdweb::PromiseCallbacks copyToCallback;
-    copyToCallback.thenFunc = [this, wasmVideoOutput, oneVideoFrame, frameBuffer,
+    copyToCallback.thenFunc = [this, videoOutputGuard, wasmVideoOutput, oneVideoFrame, frameBuffer,
                                 displayWidth, displayHeight]
             (emscripten::val frameLayout)
     {
+        if (!videoOutputGuard) {
+            oneVideoFrame.call<emscripten::val>("close");
+            return;
+        }
         if (frameLayout.isNull() || frameLayout.isUndefined()) {
             qCDebug(qWasmMediaVideoOutput) << "theres no frameLayout";
             return;
@@ -1261,6 +1283,10 @@ void QWasmVideoOutput::videoFrameTimerCallback()
         }
     }
 
+    // canplaythrough and playing both land here, one loop per output is enough.
+    if (m_animationFrameRequestId)
+        return;
+
     // Single-shot callback: re-registers each frame so multiple QWasmVideoOutput
     // instances can coexist. emscripten_request_animation_frame_loop allows only one
     // active loop globally and would cancel another instance.
@@ -1269,15 +1295,16 @@ void QWasmVideoOutput::videoFrameTimerCallback()
         Q_UNUSED(frameTime);
 
         QWasmVideoOutput *videoOutput = reinterpret_cast<QWasmVideoOutput *>(context);
-        if (!videoOutput || videoOutput->m_isStopped) {
-            qCWarning(qWasmMediaVideoOutput) << "frame loop exit: isStopped=" << (videoOutput ? videoOutput->m_isStopped : true)
-                                             << "mode=" << (videoOutput ? videoOutput->m_currentVideoMode : -1);
+        videoOutput->m_animationFrameRequestId = 0;
+        if (videoOutput->m_isStopped) {
+            qCWarning(qWasmMediaVideoOutput) << "frame loop exit: isStopped=" << videoOutput->m_isStopped
+                                             << "mode=" << videoOutput->m_currentVideoMode;
             return false;
         }
 
         if (videoOutput->m_currentVideoMode == QWasmVideoOutput::VideoDisplay
             && videoOutput->m_currentMediaStatus != MediaStatus::LoadedMedia) {
-            emscripten_request_animation_frame(frame, context);
+            videoOutput->m_animationFrameRequestId = emscripten_request_animation_frame(frame, context);
             return true;
         }
 
@@ -1293,7 +1320,7 @@ void QWasmVideoOutput::videoFrameTimerCallback()
                                            << "paused=" << videoElement["paused"].as<bool>()
                                            << "ended=" << videoElement["ended"].as<bool>()
                                            << "readyState=" << videoElement["readyState"].as<int>();
-            emscripten_request_animation_frame(frame, context);
+            videoOutput->m_animationFrameRequestId = emscripten_request_animation_frame(frame, context);
             return true;
         }
 
@@ -1306,13 +1333,13 @@ void QWasmVideoOutput::videoFrameTimerCallback()
             videoOutput->videoComputeFrame(context);
         }
 
-        emscripten_request_animation_frame(frame, context);
+        videoOutput->m_animationFrameRequestId = emscripten_request_animation_frame(frame, context);
         return true;
     };
     if ((!m_isStopped  && m_video["className"].as<std::string>() == "Camera" && m_cameraIsReady)
         || (!m_isStopped  && m_currentVideoMode == QWasmVideoOutput::SurfaceCapture)
         || isReady())
-        emscripten_request_animation_frame(frame, this);
+        m_animationFrameRequestId = emscripten_request_animation_frame(frame, this);
 }
 
 QVideoFrameFormat::PixelFormat QWasmVideoOutput::fromJsPixelFormat(std::string_view videoFormat)
@@ -1362,7 +1389,7 @@ emscripten::val QWasmVideoOutput::getDeviceCapabilities()
         }
     } else {
         // camera not started track capabilities not available
-        emit errorOccured(QMediaPlayer::ResourceError, QStringLiteral("capabilities not available"));
+        Q_EMIT errorOccured(QMediaPlayer::ResourceError, QStringLiteral("capabilities not available"));
     }
 
     return emscripten::val::undefined();

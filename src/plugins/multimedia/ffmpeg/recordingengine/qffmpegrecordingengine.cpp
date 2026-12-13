@@ -1,9 +1,11 @@
 // Copyright (C) 2021 The Qt Company Ltd.
 // SPDX-License-Identifier: LicenseRef-Qt-Commercial OR LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only
 #include "qffmpegrecordingengine_p.h"
-#include "qffmpegencodinginitializer_p.h"
+
 #include "qffmpegaudioencoder_p.h"
 #include "qffmpegaudioinput_p.h"
+#include "qffmpegencodinginitializer_p.h"
+#include "qffmpegmediaformatinfo_p.h"
 #include "qffmpegrecordingengineutils_p.h"
 
 #include "private/qmultimediautils_p.h"
@@ -60,6 +62,8 @@ AVDictionaryHolder muxerOptions(const AVFormatContext *formatContext)
 
 } // namespace
 
+using namespace Qt::StringLiterals;
+
 RecordingEngine::RecordingEngine(const QMediaEncoderSettings &settings,
                  std::unique_ptr<EncodingFormatContext> context)
     : m_settings(settings), m_formatContext(std::move(context)), m_muxer(new Muxer(this))
@@ -80,7 +84,7 @@ void RecordingEngine::addAudioInput(QFFmpegAudioInput *input)
     Q_ASSERT(m_state == State::FormatsInitializing);
 
     if (input->device.isNull()) {
-        emit streamInitializationError(QMediaRecorder::ResourceError,
+        Q_EMIT streamInitializationError(QMediaRecorder::ResourceError,
                                        QLatin1StringView("Audio device is null"));
         return;
     }
@@ -88,13 +92,16 @@ void RecordingEngine::addAudioInput(QFFmpegAudioInput *input)
     const QAudioFormat format = input->device.preferredFormat();
 
     if (!format.isValid()) {
-        emit streamInitializationError(
+        Q_EMIT streamInitializationError(
                 QMediaRecorder::FormatError,
                 QLatin1StringView("Audio device has invalid preferred format"));
         return;
     }
 
     AudioEncoder *audioEncoder = createAudioEncoder(format);
+    if (!audioEncoder)
+        return;
+
     connectEncoderToSource(audioEncoder, input);
 }
 
@@ -107,6 +114,8 @@ void RecordingEngine::addAudioBufferInput(QPlatformAudioBufferInput *input,
     const QAudioFormat format = firstBuffer.isValid() ? firstBuffer.format() : input->audioFormat();
 
     AudioEncoder *audioEncoder = createAudioEncoder(format);
+    if (!audioEncoder)
+        return;
 
     // set the buffer before connecting to avoid potential races
     if (firstBuffer.isValid())
@@ -118,6 +127,13 @@ void RecordingEngine::addAudioBufferInput(QPlatformAudioBufferInput *input,
 AudioEncoder *RecordingEngine::createAudioEncoder(const QAudioFormat &format)
 {
     Q_ASSERT(format.isValid());
+
+    const AVCodecID codecID = QFFmpegMediaFormatInfo::codecIdForAudioCodec(m_settings.audioCodec());
+    if (codecID == AV_CODEC_ID_NONE) {
+        Q_EMIT streamInitializationError(QMediaRecorder::FormatError,
+                                         u"No audio encoder available for the selected format"_s);
+        return nullptr;
+    }
 
     auto audioEncoder = new AudioEncoder(*this, format, m_settings);
 
@@ -168,14 +184,14 @@ bool RecordingEngine::startEncoders()
 {
     Q_ASSERT(m_state == State::FormatsInitializing);
     Q_ASSERT(m_formatsInitializer);
-    m_formatsInitializer.reset();
 
     if (m_audioEncoders.empty() && m_videoEncoders.empty()) {
-        emit sessionError(QMediaRecorder::ResourceError,
+        Q_EMIT sessionError(QMediaRecorder::ResourceError,
                           QLatin1StringView("No valid stream found for encoding"));
         return false;
     }
 
+    m_formatsInitializer.reset();
     m_state = State::EncodersInitializing;
 
     std::vector<QFuture<bool>> resolutions;
@@ -224,7 +240,7 @@ void RecordingEngine::EncodingFinalizer::run()
         const int res = av_write_trailer(m_recordingEngine.avFormatContext());
         if (res < 0) {
             qCWarning(qLcFFmpegEncoder) << "could not write trailer" << res << AVError(res);
-            emit m_recordingEngine.sessionError(QMediaRecorder::FormatError,
+            Q_EMIT m_recordingEngine.sessionError(QMediaRecorder::FormatError,
                                                 QLatin1String("Cannot write trailer: ")
                                                         + err2str(res));
         }
@@ -235,7 +251,7 @@ void RecordingEngine::EncodingFinalizer::run()
     m_recordingEngine.m_formatContext->closeAVIO();
 
     qCDebug(qLcFFmpegEncoder) << "Media recording finalized";
-    emit m_recordingEngine.finalizationDone();
+    Q_EMIT m_recordingEngine.finalizationDone();
     m_recordingEngine.deleteLater(); // defer destruction to m_recordingEngine's thread
 }
 
@@ -283,7 +299,7 @@ void RecordingEngine::newTimeStamp(qint64 time)
     QMutexLocker locker(&m_timeMutex);
     if (time > m_timeRecorded) {
         m_timeRecorded = time;
-        emit durationChanged(time);
+        Q_EMIT durationChanged(time);
     }
 }
 
@@ -294,8 +310,14 @@ bool RecordingEngine::isEndOfSourceStreams() const
 
 void RecordingEngine::handleSourceEndOfStream()
 {
+    // Once finalizing, the EncodingFinalizer thread owns the encoders and deletes
+    // them, so we must not access them. The recording is stopping anyway.
+    // This can be reached via queued end-of-stream signals emitted before finalize().
+    if (m_state == State::Finalizing)
+        return;
+
     if (m_autoStop && isEndOfSourceStreams())
-        emit autoStopped();
+        Q_EMIT autoStopped();
 }
 
 void RecordingEngine::handleEncodersResolved(const QList<QFuture<bool>> &resolutions)
@@ -319,7 +341,7 @@ void RecordingEngine::handleEncodersResolved(const QList<QFuture<bool>> &resolut
         if (res < 0) {
             qWarning() << "could not write header, error:" << res << AVError(res);
             allEncodersSucceeded = false;
-            emit sessionError(QMediaRecorder::ResourceError,
+            Q_EMIT sessionError(QMediaRecorder::ResourceError,
                               QStringLiteral("Cannot start writing the stream"));
         } else {
             qCDebug(qLcFFmpegEncoder) << "Stream header is successfully written";

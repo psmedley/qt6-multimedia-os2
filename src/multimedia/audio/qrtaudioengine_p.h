@@ -62,6 +62,10 @@ public:
 
     // once play() returns finished or isActive is false, the QAudioPlaybackEngine will stop the
     // voice
+    //
+    // additive mixing constraint: QRtAudioEngine zero-fills the output buffer once per callback
+    // and then invokes play() on every active voice with that same buffer, so implementations
+    // must mix additively (e.g. `+=`) rather than overwrite/clear its contents.
     [[nodiscard]] virtual VoicePlayResult play(QSpan<float>) noexcept Q_DECL_NONBLOCKING_FUNCTION = 0;
     virtual bool isActive() noexcept Q_DECL_NONBLOCKING_FUNCTION = 0;
 
@@ -182,7 +186,15 @@ public:
     using Notification = std::variant<StopNotification, VisitReply>;
 
 public:
+    enum class MoveToApplicationThread : bool {
+        No,
+        Yes,
+    };
+
     QRtAudioEngine(const QAudioDevice &, const QAudioFormat &,
+                   std::optional<AudioEndpointRole> = std::nullopt,
+                   std::optional<NativePeriodFrames> nativePeriodFrames = std::nullopt);
+    QRtAudioEngine(MoveToApplicationThread, const QAudioDevice &, const QAudioFormat &,
                    std::optional<AudioEndpointRole> = std::nullopt,
                    std::optional<NativePeriodFrames> nativePeriodFrames = std::nullopt);
     Q_DISABLE_COPY_MOVE(QRtAudioEngine)
@@ -228,6 +240,7 @@ public:
     // testing
     QAudioSink &audioSink() { return m_sink; }
     const auto &voices() const { return m_voices; }
+    void pumpAudioCallback(QSpan<float> buffer) { audioCallback(buffer); }
 
     // will return QtAudio::Stopped sink cannot be started or an error occurred
     QtAudio::State audioState() const;

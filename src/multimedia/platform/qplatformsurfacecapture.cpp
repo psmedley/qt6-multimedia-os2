@@ -26,7 +26,7 @@ void QPlatformSurfaceCapture::setActive(bool active)
         return;
 
     m_active = active;
-    emit activeChanged(active);
+    Q_EMIT activeChanged(active);
 }
 
 bool QPlatformSurfaceCapture::isActive() const
@@ -41,19 +41,38 @@ void QPlatformSurfaceCapture::setSource(Source source)
     if (m_source == source)
         return;
 
-    if (m_active)
+    if (!m_active) {
+        m_source = std::move(source);
+    } else if (const std::optional<SourceSwitchResult> result = switchActiveSource(source)) {
+        m_source = std::move(source);
+
+        if (!*result) {
+            setActiveInternal(false);
+            updateError(result->error().error, result->error().description);
+            m_active = false;
+            Q_EMIT activeChanged(false);
+        }
+    } else {
+        // Switching is not supported, so restart the stream with the new source.
         setActiveInternal(false);
 
-    m_source = std::move(source);
+        m_source = std::move(source);
 
-    if (m_active && !setActiveInternal(true)) {
-        m_active = false;
-        emit activeChanged(false);
+        if (!setActiveInternal(true)) {
+            m_active = false;
+            Q_EMIT activeChanged(false);
+        }
     }
 
     std::visit([this](const auto &source) {
-        emit sourceChanged(source);
+        Q_EMIT sourceChanged(source);
     }, m_source);
+}
+
+std::optional<QPlatformSurfaceCapture::SourceSwitchResult>
+QPlatformSurfaceCapture::switchActiveSource(const Source &)
+{
+    return std::nullopt;
 }
 
 QPlatformSurfaceCapture::Error QPlatformSurfaceCapture::error() const
@@ -72,7 +91,7 @@ void QPlatformSurfaceCapture::setFrameRate(std::optional<qreal> frameRate)
         return;
 
     m_frameRate = frameRate;
-    emit frameRateChanged(m_frameRate);
+    Q_EMIT frameRateChanged(m_frameRate);
 }
 
 std::optional<qreal> QPlatformSurfaceCapture::frameRate() const
@@ -88,16 +107,6 @@ void QPlatformSurfaceCapture::setIgnoreCursor(bool ignore)
 bool QPlatformSurfaceCapture::ignoreCursor() const
 {
     return m_ignoreCursor;
-}
-
-void QPlatformSurfaceCapture::setIgnoreDropShadow(bool ignore)
-{
-    m_ignoreDropShadow = ignore;
-}
-
-bool QPlatformSurfaceCapture::ignoreDropShadow() const
-{
-    return m_ignoreDropShadow;
 }
 
 void QPlatformSurfaceCapture::updateError(Error error, const QString &errorString)

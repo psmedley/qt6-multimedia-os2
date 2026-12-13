@@ -3,16 +3,28 @@
 
 #include "qffmpegvideoencoderutils_p.h"
 
+#include <QtFFmpegMediaPluginImpl/private/qffmpeg_p.h>
+
 #include <QtMultimedia/private/qmultimediautils_p.h>
+#include <QtCore/qglobalstatic.h>
+#include <QtCore/qloggingcategory.h>
 #include <QtCore/qoperatingsystemversion.h>
+#include <QtCore/qreadwritelock.h>
 #include <QtCore/private/qminimalflatset_p.h>
 #include <QtFFmpegMediaPluginImpl/private/qffmpegrecordingengineutils_p.h>
 
+#include <map>
+#include <mutex>
+#include <shared_mutex>
+
 extern "C" {
+#include <libavutil/hwcontext.h>
 #include <libavutil/pixdesc.h>
 }
 
 QT_BEGIN_NAMESPACE
+
+Q_STATIC_LOGGING_CATEGORY(qLcVideoEncoderUtils, "qt.multimedia.ffmpeg.videoencoderutils");
 
 namespace QFFmpeg {
 
@@ -139,11 +151,205 @@ bool isHwFormatAcceptedByCodec(AVPixelFormat pixFormat)
     }
 }
 
+// The sw formats commonly accepted by mpeg2, mpeg4, h264, h265, vp8, vp9 and av1 encoders.
+// Probing is only a fallback for codecs that tell us nothing, so the list is deliberately short;
+// scoreTargetSwFormat() takes care of ranking whatever we find.
+static constexpr AVPixelFormat probeCandidates[] = {
+    AV_PIX_FMT_YUV420P,     AV_PIX_FMT_NV12,        AV_PIX_FMT_NV21,        AV_PIX_FMT_YUVJ420P,
+    AV_PIX_FMT_YUV422P,     AV_PIX_FMT_YUV444P,     AV_PIX_FMT_YUVA420P,    AV_PIX_FMT_P010LE,
+    AV_PIX_FMT_YUV420P10LE, AV_PIX_FMT_YUV422P10LE, AV_PIX_FMT_YUV444P10LE, AV_PIX_FMT_GRAY8,
+};
+
+class ProbedPixelFormatCache
+{
+public:
+    std::vector<AVPixelFormat> pixelFormats(const Codec &codec, QSize resolution,
+                                            const HWAccel *accel);
+
+private:
+    std::optional<std::vector<AVPixelFormat>> lookup(const AVCodec *codec, QSize resolution,
+                                                     AVPixelFormat hwFormat);
+
+    struct ProbeRecord
+    {
+        QSize resolution;
+        AVPixelFormat hwFormat = AV_PIX_FMT_NONE;
+        AVPixelFormat format = AV_PIX_FMT_NONE;
+        bool supported = false;
+    };
+
+    QReadWriteLock m_lock;
+    std::multimap<const AVCodec *, ProbeRecord> m_cache;
+};
+
+std::vector<AVPixelFormat>
+ProbedPixelFormatCache::pixelFormats(const Codec &codec, QSize resolution, const HWAccel *accel)
+{
+    const AVPixelFormat hwFormat = accel ? accel->hwFormat() : AV_PIX_FMT_NONE;
+
+    {
+        std::shared_lock locker(m_lock);
+        if (std::optional cached = lookup(codec.get(), resolution, hwFormat))
+            return *cached;
+    }
+
+    std::unique_lock locker(m_lock);
+    if (std::optional cached = lookup(codec.get(), resolution, hwFormat))
+        return *cached;
+
+    const std::vector<AVPixelFormat> supported = probePixelFormats(codec, resolution, accel);
+    qCDebug(qLcVideoEncoderUtils) << "Probed pixel formats for" << codec.name() << "at"
+                                  << resolution << "hwFormat" << hwFormat << ":" << supported;
+
+    using namespace QtMultimediaPrivate;
+    for (AVPixelFormat format : probeCandidates)
+        m_cache.emplace(codec.get(),
+                        ProbeRecord{
+                                resolution,
+                                hwFormat,
+                                format,
+                                ranges::contains(supported, format),
+                        });
+
+    return supported;
+}
+
+std::optional<std::vector<AVPixelFormat>>
+ProbedPixelFormatCache::lookup(const AVCodec *codec, QSize resolution, AVPixelFormat hwFormat)
+{
+    using namespace QtMultimediaPrivate;
+    namespace ranges = QtMultimediaPrivate::ranges;
+
+    auto range_pair = m_cache.equal_range(codec);
+    ranges::subrange<std::multimap<const AVCodec *, ProbeRecord>::iterator> range{
+        range_pair.first,
+        range_pair.second,
+    };
+
+    auto matches = [&](const auto &entry) {
+        return entry.second.resolution == resolution && entry.second.hwFormat == hwFormat;
+    };
+
+    if (!ranges::any_of(range, matches))
+        return std::nullopt;
+
+    return views::filter(range, [&](const auto &entry) {
+        return matches(entry) && entry.second.supported;
+    }) | views::transform([](const auto &entry) {
+        return entry.second.format;
+    }) | ranges::to<std::vector>();
+}
+
+Q_GLOBAL_STATIC(ProbedPixelFormatCache, probedPixelFormatCache)
+
+bool isProbingDisabled()
+{
+    static const bool disabled =
+            qEnvironmentVariableIntValue("QT_FFMPEG_DISABLE_ENCODER_PROBE") != 0;
+    return disabled;
+}
+
+AVBufferUPtr createProbeFramesContext(const HWAccel &accel, AVPixelFormat swFormat,
+                                      QSize resolution)
+{
+    AVBufferUPtr framesContext{ av_hwframe_ctx_alloc(accel.hwDeviceContextAsBuffer()) };
+    if (!framesContext)
+        return nullptr;
+
+    auto *context = reinterpret_cast<AVHWFramesContext *>(framesContext->data);
+    context->format = accel.hwFormat();
+    context->sw_format = swFormat;
+    context->width = resolution.width();
+    context->height = resolution.height();
+
+    if (av_hwframe_ctx_init(framesContext.get()) < 0)
+        return nullptr;
+
+    return framesContext;
+}
+
+// Some hw encoders (e.g. nvenc, qsv) advertise the sw formats they can consume directly in
+// codec.pixelFormats(), on top of their own hw pixel format. Others (e.g. vaapi) only ever
+// declare their own hw pixel format there and rely entirely on the hw accel's frame
+// constraints (valid_sw_formats) to describe the sw formats they accept.
+bool codecDeclaresSwFormats(const Codec &codec, QSize resolution, const HWAccel *accel)
+{
+    const std::vector<AVPixelFormat> formats = encoderPixelFormats(codec, resolution, accel);
+    return QtMultimediaPrivate::ranges::any_of(formats, [](AVPixelFormat fmt) {
+        return !isHwPixelFormat(fmt);
+    });
+}
+
+inline constexpr auto filterSuitablePixelFormats =
+        QtMultimediaPrivate::views::filter([](const ScoredPixelFormat &scoredFmt) {
+    return scoredFmt.score > AVScore::NotSuitableAVScore;
+});
+
 } // namespace
 
+std::vector<AVPixelFormat> probePixelFormats(const Codec &codec, QSize resolution,
+                                             const HWAccel *accel)
+{
+    std::vector<AVPixelFormat> result;
+
+    for (AVPixelFormat format : probeCandidates) {
+        AVCodecContextUPtr context{ avcodec_alloc_context3(codec.get()) };
+        if (!context) {
+            qCWarning(qLcVideoEncoderUtils)
+                    << "Could not allocate codec context to probe" << codec.name();
+            break;
+        }
+
+        QSpan<const AVRational> supportedFrameRates = codec.frameRates();
+        const AVRational frameRate =
+                supportedFrameRates.empty() ? AVRational{ 25, 1 } : supportedFrameRates.front();
+
+        context->width = resolution.width();
+        context->height = resolution.height();
+        context->time_base = { frameRate.den, frameRate.num };
+        context->framerate = frameRate;
+
+        AVBufferUPtr framesContext;
+        if (accel) {
+            framesContext = createProbeFramesContext(*accel, format, resolution);
+            if (!framesContext)
+                continue;
+            context->hw_frames_ctx = av_buffer_ref(framesContext.get());
+            context->pix_fmt = accel->hwFormat();
+        } else {
+            context->pix_fmt = format;
+        }
+
+        AVDictionaryHolder opts;
+        applyExperimentalCodecOptions(codec, opts);
+
+        if (avcodec_open2(context.get(), codec.get(), opts) >= 0)
+            result.push_back(format);
+    }
+
+    return result;
+}
+
+std::vector<AVPixelFormat> encoderPixelFormats(const Codec &codec, QSize resolution,
+                                               const HWAccel *accel)
+{
+    // An empty result from FFmpeg means 'unknown', not 'nothing is supported', so fall back to
+    // asking the encoder itself rather than guessing.
+    const QSpan<const AVPixelFormat> declared = codec.pixelFormats();
+    if (!declared.empty() || isProbingDisabled())
+        return std::vector<AVPixelFormat>(declared.begin(), declared.end());
+
+    return probedPixelFormatCache->pixelFormats(codec, resolution, accel);
+}
+
+AVScore scoreTargetSwFormat(AVPixelFormat source, AVPixelFormat target)
+{
+    const auto *desc = av_pix_fmt_desc_get(source);
+    return desc ? scoreTargetSwFormat(desc, target) : AVScore::NotSuitableAVScore;
+}
+
 std::optional<AVPixelFormat> findTargetSWFormat(AVPixelFormat sourceSWFormat, const Codec &codec,
-                                                const HWAccel &accel,
-                                                const AVPixelFormatSet &prohibitedFormats)
+                                                const HWAccel &accel, QSize resolution)
 {
     using namespace QtMultimediaPrivate;
 
@@ -155,41 +361,96 @@ std::optional<AVPixelFormat> findTargetSWFormat(AVPixelFormat sourceSWFormat, co
         const auto validSWFormatsForHWAccel =
                 makeSpan(constraints->valid_sw_formats) | ranges::to<QMinimalFlatSet>();
 
-        const auto codecPixelFormats = codec.pixelFormats();
-        auto validCodecPixelFormats = views::filter(codecPixelFormats, [&](AVPixelFormat fmt) {
-            if (!validSWFormatsForHWAccel.contains(fmt))
-                return false;
+        auto bestPixelFormat = [&]() -> std::optional<AVPixelFormat> {
+            if (codecDeclaresSwFormats(codec, resolution, &accel)) {
+                // If the codec declares sw formats, we can find the best one among the intersection
+                // of the codec's sw formats and the valid sw formats for the hw accel.
+                const std::vector<AVPixelFormat> codecPixelFormats =
+                        encoderPixelFormats(codec, resolution, &accel);
+                auto formats = views::filter(codecPixelFormats, [&](AVPixelFormat fmt) {
+                    return validSWFormatsForHWAccel.contains(fmt);
+                });
 
-            return !prohibitedFormats.count(fmt);
-        });
+                return findBestAVValue(formats, scoreTargetSwFormat);
+            } else {
+                return findBestAVValue(validSWFormatsForHWAccel, scoreTargetSwFormat);
+            }
+        }();
 
-        if constexpr (false) {
-            qDebug() << "validSWFormats" << (validSWFormatsForHWAccel | ranges::to<std::vector>())
-                     << "scoredPixelFormats"
-                     << (validCodecPixelFormats | views::transform([&](auto arg) {
-                return std::pair(arg, scoreTargetSwFormat(arg));
-            }) | ranges::to<std::vector>());
-        }
-
-        std::optional bestPixelFormat =
-                findBestAVValue(validCodecPixelFormats, scoreTargetSwFormat);
         if (bestPixelFormat)
             return bestPixelFormat;
     }
 
     // Some codecs, e.g. mediacodec, don't expose constraints, let's find the format in
-    // codec->pix_fmts (avcodec_get_supported_config with AV_CODEC_CONFIG_PIX_FORMAT since n7.1)
-    const auto codecPixelFormats = codec.pixelFormats();
-    auto pixelFormats = views::filter(codecPixelFormats, [&](AVPixelFormat fmt) {
-        return !prohibitedFormats.count(fmt);
+    // codec->pix_fmts (avcodec_get_supported_config with AV_CODEC_CONFIG_PIX_FORMAT since n7.1),
+    // or, if the codec declares nothing at all, in the probed formats.
+    const std::vector<AVPixelFormat> codecPixelFormats =
+            encoderPixelFormats(codec, resolution, &accel);
+    return findBestAVValue(codecPixelFormats, scoreTargetSwFormat);
+}
+
+std::vector<ScoredPixelFormat> findAndScoreTargetSWFormats(AVPixelFormat sourceSWFormat,
+                                                           const Codec &codec,
+                                                           const HWAccel *accel, QSize resolution)
+{
+    if constexpr (false) {
+        qDebug() << "findAndScoreTargetSWFormats" << codec.name() << codec.id();
+    }
+
+    using namespace QtMultimediaPrivate;
+
+    auto scoreTargetSwFormat = targetSwFormatScoreCalculator(sourceSWFormat);
+
+    auto score = views::transform([&](AVPixelFormat arg) {
+        return ScoredPixelFormat{ arg, scoreTargetSwFormat(arg) };
     });
 
-    return findBestAVValue(pixelFormats, scoreTargetSwFormat);
+    std::vector<ScoredPixelFormat> scoredPixelFormats = [&] {
+        const AVHWFramesConstraints *constraints = accel ? accel->constraints() : nullptr;
+        if (constraints && constraints->valid_sw_formats) {
+            const auto validSWFormatsForHWAccel =
+                    makeSpan(constraints->valid_sw_formats) | ranges::to<QMinimalFlatSet>();
+
+            if (codecDeclaresSwFormats(codec, resolution, accel)) {
+                // If the codec declares sw formats, we can find the best one among the intersection
+                // of the codec's sw formats and the valid sw formats for the hw accel.
+                const std::vector<AVPixelFormat> codecPixelFormats =
+                        encoderPixelFormats(codec, resolution, accel);
+                auto validCodecPixelFormats =
+                        views::filter(codecPixelFormats, [&](AVPixelFormat fmt) {
+                    return validSWFormatsForHWAccel.contains(fmt);
+                });
+                return validCodecPixelFormats | score | filterSuitablePixelFormats
+                        | ranges::to<std::vector>();
+            } else {
+                // The codec only declares its own hw pixel format (e.g. vaapi); the sw formats it
+                // actually accepts come solely from the hw accel's frame constraints.
+                return validSWFormatsForHWAccel | score | filterSuitablePixelFormats
+                        | ranges::to<std::vector>();
+            }
+        } else {
+            // Some codecs, e.g. mediacodec, don't expose constraints, and pure software
+            // codecs (accel == nullptr) never have constraints at all; let's find the
+            // format in codec->pix_fmts (avcodec_get_supported_config with
+            // AV_CODEC_CONFIG_PIX_FORMAT since n7.1), or, if the codec declares nothing at
+            // all, in the probed formats.
+
+            const std::vector<AVPixelFormat> codecPixelFormats =
+                    encoderPixelFormats(codec, resolution, accel);
+            return codecPixelFormats | score | filterSuitablePixelFormats
+                    | ranges::to<std::vector>();
+        }
+    }();
+
+    ranges::sort(scoredPixelFormats, [](const ScoredPixelFormat &a, const ScoredPixelFormat &b) {
+        return a.score > b.score;
+    });
+
+    return scoredPixelFormats;
 }
 
 std::optional<AVPixelFormat> findTargetFormat(AVPixelFormat sourceSWFormat, const Codec &codec,
-                                              const HWAccel *accel,
-                                              const AVPixelFormatSet &prohibitedFormats)
+                                              const HWAccel *accel, QSize resolution)
 {
     using namespace QtMultimediaPrivate;
 
@@ -197,8 +458,8 @@ std::optional<AVPixelFormat> findTargetFormat(AVPixelFormat sourceSWFormat, cons
         const auto hwFormat = accel->hwFormat();
 
         // TODO: handle codec->capabilities & AV_CODEC_CAP_HARDWARE here
-        if (!isHwFormatAcceptedByCodec(hwFormat) || prohibitedFormats.count(hwFormat))
-            return findTargetSWFormat(sourceSWFormat, codec, *accel, prohibitedFormats);
+        if (!isHwFormatAcceptedByCodec(hwFormat))
+            return findTargetSWFormat(sourceSWFormat, codec, *accel, resolution);
 
         const auto constraints = accel->constraints();
         if (constraints && ranges::contains(makeSpan(constraints->valid_hw_formats), hwFormat))
@@ -211,26 +472,25 @@ std::optional<AVPixelFormat> findTargetFormat(AVPixelFormat sourceSWFormat, cons
             return hwFormat;
     }
 
-    const auto pixelFormats = codec.pixelFormats();
+    const auto pixelFormats = encoderPixelFormats(codec, resolution, nullptr);
     if (pixelFormats.empty()) {
-        qWarning() << "Codec pix formats are undefined, it's likely to behave incorrectly";
+        qCWarning(qLcVideoEncoderUtils)
+                << "Codec pix formats are undefined and probing" << codec.name()
+                << "found none either, it's likely to behave incorrectly";
 
         return sourceSWFormat;
     }
 
-    auto candidatePixelFormats = views::filter(pixelFormats, [&](AVPixelFormat fmt) {
-        return !prohibitedFormats.count(fmt);
-    });
-
     auto swScoreCalculator = targetSwFormatScoreCalculator(sourceSWFormat);
-    return findBestAVValue(candidatePixelFormats, swScoreCalculator);
+    return findBestAVValue(pixelFormats, swScoreCalculator);
 }
 
-AVScore findSWFormatScores(const Codec &codec, AVPixelFormat sourceSWFormat)
+AVScore findSWFormatScores(const Codec &codec, AVPixelFormat sourceSWFormat, QSize resolution)
 {
-    const auto pixelFormats = codec.pixelFormats();
+    const auto pixelFormats = encoderPixelFormats(codec, resolution, nullptr);
     if (pixelFormats.empty())
-        // codecs without pixel formats are suspicious
+        // codecs that neither declare pixel formats nor accept any of the probed ones
+        // are suspicious
         return MinAVScore;
 
     auto formatScoreCalculator = targetSwFormatScoreCalculator(sourceSWFormat);

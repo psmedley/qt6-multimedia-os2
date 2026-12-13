@@ -18,7 +18,6 @@
 #include "qtconfigmacros.h"
 
 #include <limits>
-#include <unordered_set>
 #include <variant>
 #include <QtCore/qglobal.h>
 #include <QtCore/qdebug.h>
@@ -109,6 +108,11 @@ constexpr inline AVScore &operator-=(AVScore &a, int b)
 {
     return a = a - b;
 }
+constexpr AVScore operator-(const AVScore &d)
+{
+    return AVScore(-qToUnderlying(d));
+}
+
 inline QDebug operator<<(QDebug dbg, AVScore score)
 {
     dbg << qToUnderlying(score);
@@ -116,7 +120,15 @@ inline QDebug operator<<(QDebug dbg, AVScore score)
 }
 
 using PixelOrSampleFormat = std::variant<AVPixelFormat, AVSampleFormat>;
-using AVPixelFormatSet = std::unordered_set<AVPixelFormat>;
+
+namespace Literals {
+
+constexpr AVScore operator""_avscore(unsigned long long arg)
+{
+    return AVScore(arg);
+}
+
+} // namespace Literals
 
 } // namespace QFFmpeg
 

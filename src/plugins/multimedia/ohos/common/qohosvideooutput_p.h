@@ -48,15 +48,16 @@ public:
 
     QVideoSink *sink() const { return m_sink; }
 
-signals:
+Q_SIGNALS:
     void surfaceReady();
 
-private slots:
+private Q_SLOTS:
     void onNewFrame(const QVideoFrame &frame);
     void onRhiChanged();
     void updateDisplayRotation();
 
 private:
+    void tearDownTextureThread();
     QPointer<QVideoSink> m_sink;
     ContentSource m_contentSource;
     QSize m_videoSize;

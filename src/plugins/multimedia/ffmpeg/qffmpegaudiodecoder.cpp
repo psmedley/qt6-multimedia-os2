@@ -16,6 +16,8 @@ QT_BEGIN_NAMESPACE
 namespace QFFmpeg
 {
 
+using TrackType = QPlatformMediaPlayer::TrackType;
+
 class SteppingAudioRenderer : public Renderer
 {
     Q_OBJECT
@@ -34,12 +36,12 @@ public:
             m_resampler = QFFmpegResampler::createFromCodecContext(frame.codecContext(), m_format);
 
         if (m_resampler)
-            emit newAudioBuffer(m_resampler->resample(frame.avFrame()));
+            Q_EMIT newAudioBuffer(m_resampler->resample(frame.avFrame()));
 
         return {};
     }
 
-signals:
+Q_SIGNALS:
     void newAudioBuffer(QAudioBuffer);
 
 private:
@@ -56,9 +58,9 @@ public:
     {
     }
 
-    RendererPtr createRenderer(QPlatformMediaPlayer::TrackType trackType) override
+    RendererPtr createRenderer(TrackType trackType) override
     {
-        if (trackType != QPlatformMediaPlayer::AudioStream)
+        if (trackType != TrackType::AudioStream)
             return RendererPtr{ {}, {} };
 
         auto result = createPlaybackEngineObject<SteppingAudioRenderer>(m_format);
@@ -79,7 +81,7 @@ public:
         // updateObjectsPausedState();
     }
 
-signals:
+Q_SIGNALS:
     void newAudioBuffer(QAudioBuffer);
 
 private:
@@ -149,7 +151,7 @@ void QFFmpegAudioDecoder::start()
 
     if (media) {
         Q_ASSERT(media.value());
-        if (media.value()->streamInfo(QPlatformMediaPlayer::AudioStream).isEmpty())
+        if (media.value()->streamInfo(QFFmpeg::TrackType::AudioStream).isEmpty())
             error(QAudioDecoder::FormatError,
                   QLatin1String("The media doesn't contain an audio stream"));
         else

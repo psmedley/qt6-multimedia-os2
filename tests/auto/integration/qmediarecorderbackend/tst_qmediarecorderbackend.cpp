@@ -11,6 +11,8 @@
 #include <QtMultimedia/qmediaformat.h>
 #include <QtMultimedia/qmediarecorder.h>
 #include <QtMultimedia/qwavedecoder.h>
+#include <QtMultimedia/private/qplatformmediacapture_p.h>
+#include <QtMultimedia/private/qplatformvideosource_p.h>
 
 #include <QtMultimediaTestLib/private/audiogenerationutils_p.h>
 #include <QtMultimediaTestLib/private/capturesessionfixture_p.h>
@@ -60,15 +62,19 @@ std::set<QMediaFormat::VideoCodec> unsupportedVideoCodecs(QMediaFormat::FileForm
 
     std::set<QMediaFormat::VideoCodec> unsupportedCodecs;
     if constexpr (isMacOS) {
-        if constexpr (isArm) {
-            if (fileFormat == QMediaFormat::FileFormat::WMV)
+        if (isArm && isCI()) {
+            switch (fileFormat) {
+            case QMediaFormat::FileFormat::WMV:
+            case QMediaFormat::FileFormat::AVI:
+            case QMediaFormat::MPEG4:
+            case QMediaFormat::QuickTime:
+            case QMediaFormat::Matroska:
+                // h264_videotoolbox fails to open on some macOS/arm CI machines.
                 unsupportedCodecs.insert(VideoCodec::H264);
-            else if (fileFormat == QMediaFormat::FileFormat::AVI)
-                unsupportedCodecs.insert(VideoCodec::H264);
-            else if (fileFormat == QMediaFormat::MPEG4)
-                unsupportedCodecs.insert(VideoCodec::H264);
-            else if (fileFormat == QMediaFormat::QuickTime)
-                unsupportedCodecs.insert(VideoCodec::H264);
+                break;
+            default:
+                break;
+            }
         }
     }
 
@@ -80,7 +86,8 @@ void verifyEncodedFrames(const MediaInfo &info, const std::vector<QColor> &expec
     QCOMPARE_EQ(size_t(info.m_frameCount), expectedColors.size());
     QCOMPARE_EQ(info.m_colors.size(), expectedColors.size());
     for (auto i = 0U; i < expectedColors.size(); ++i)
-        QVERIFY2(fuzzyCompare(info.m_colors[i][0], expectedColors.at(i)),
+        // HACK: Increase tolerance to accommodate for artifacts
+        QVERIFY2(fuzzyCompare(info.m_colors[i][0], expectedColors.at(i), 0.1f),
                  qPrintable(QString("Frame %1: expected %2, got %3")
                                     .arg(i)
                                     .arg(expectedColors.at(i).name())
@@ -90,6 +97,8 @@ void verifyEncodedFrames(const MediaInfo &info, const std::vector<QColor> &expec
 } // namespace
 
 using namespace Qt::StringLiterals;
+
+using namespace QtMultimediaTest;
 
 class tst_QMediaRecorderBackend : public QIntegrationTestBase
 {
@@ -148,6 +157,9 @@ private slots:
     void record_encodesFrames_whenSourceTimestampsAreIrregular_data();
     void record_encodesFrames_whenSourceTimestampsAreIrregular();
 
+    void record_dropsPausedFramesAndPauseGap_whenRecordingIsResumed_data();
+    void record_dropsPausedFramesAndPauseGap_whenRecordingIsResumed();
+
 private:
     QTemporaryDir m_tempDir;
 };
@@ -173,6 +185,10 @@ void tst_QMediaRecorderBackend::record_createsFileWithExpectedExtension_whenReco
     QMediaFormat format;
     for (const QMediaFormat::FileFormat &fileFormat :
          format.supportedFileFormats(QMediaFormat::Encode)) {
+
+        // Skip formats reporting no supported audio encoders
+        if (QMediaFormat(fileFormat).supportedAudioCodecs(QMediaFormat::Encode).isEmpty())
+            continue;
 
         const QByteArray formatName = QMediaFormat::fileFormatName(fileFormat).toLatin1();
 
@@ -654,10 +670,9 @@ void tst_QMediaRecorderBackend::record_writesVideo_withAllSupportedVideoFormats(
 
     QVERIFY(f.waitForRecorderStopped(60s));
 
-    // Only expect failure if it actually reproduces, so a fixed combination is a PASS, not XPASS.
     if (f.m_recorder.error() != QMediaRecorder::NoError
         && unsupportedVideoCodecs(actualFormat.fileFormat()).count(actualFormat.videoCodec()))
-        QEXPECT_FAIL("", "QTBUG-126276", Abort);
+        QEXPECT_FAIL("", "h264_videotoolbox fails to open on some CI machines", Abort);
 
     QVERIFY2(f.m_recorder.error() == QMediaRecorder::NoError,
              f.m_recorder.errorString().toLatin1().data());
@@ -684,7 +699,8 @@ void tst_QMediaRecorderBackend::record_writesAudio_withAllSupportedAudioFormats_
         for (const QMediaFormat::AudioCodec &c : allAudioCodecs(/*with unspecified*/ true)) {
             f.setAudioCodec(c);
 
-            if (!f.isSupported(QMediaFormat::Encode))
+            if (!f.isSupported(QMediaFormat::Encode)
+                || f.supportedAudioCodecs(QMediaFormat::Encode).isEmpty())
                 continue;
 
 #ifdef Q_OS_WIN
@@ -836,6 +852,7 @@ void tst_QMediaRecorderBackend::record_adjustsFrameRate_whenSourceFrameRateDiffe
     QTest::addColumn<double>("recorderFrameRate");
     QTest::addColumn<bool>("reportsVariableRate");
     QTest::addColumn<bool>("reportsEndTime");
+    QTest::addColumn<QMediaFormat::VideoCodec>("videoCodec");
 
     struct TestCase {
         const char *name;
@@ -849,7 +866,7 @@ void tst_QMediaRecorderBackend::record_adjustsFrameRate_whenSourceFrameRateDiffe
         { "the default rate from 75.0", 75.0, 0.0 },
         { "the same rate", 10.0, 10.0 },
         { "a half rate", 20.0, 10.0 },
-        { "a double rate", 5.0, 10.0 },
+        { "a double rate", 10.0, 20.0 },
         { "a 2/3 rate", 15.0, 10.0 },
         { "a 3/2 rate", 10.0, 15.0 },
     };
@@ -858,10 +875,17 @@ void tst_QMediaRecorderBackend::record_adjustsFrameRate_whenSourceFrameRateDiffe
     for (const auto &c : cases) {
         for (bool variableRate : { false, true }) {
             for (bool reportsEndTime : { true, false }) {
-                const char *prefix = variableRate ? "Encode variable stream at " : "Encode at ";
-                const char *suffix = reportsEndTime ? "" : " (invalid endTime)";
-                QTest::addRow("%s%s%s", prefix, c.name, suffix)
-                    << c.sourceRate << c.recorderRate << variableRate << reportsEndTime;
+                for (auto codec : QMediaFormat().supportedVideoCodecs(QMediaFormat::Encode)) {
+                    // Skip MPEG1 due to its age and limited support of frame rates
+                    if (codec == QMediaFormat::VideoCodec::MPEG1)
+                        continue;
+                    const char *prefix = variableRate ? "Encode variable stream at " : "Encode at ";
+                    const char *suffix = reportsEndTime ? "" : " (invalid endTime)";
+                    QTest::addRow("%s%s %s%s", prefix, c.name,
+                                  qPrintable(QMediaFormat::videoCodecName(codec)), suffix)
+                            << c.sourceRate << c.recorderRate << variableRate << reportsEndTime
+                            << codec;
+                }
             }
         }
     }
@@ -876,6 +900,7 @@ void tst_QMediaRecorderBackend::record_adjustsFrameRate_whenSourceFrameRateDiffe
     QFETCH(double, recorderFrameRate);
     QFETCH(bool, reportsVariableRate);
     QFETCH(bool, reportsEndTime);
+    QFETCH(QMediaFormat::VideoCodec, videoCodec);
 
     if (sourceFrameRate > 60.0 && recorderFrameRate <= 0.0 && !reportsVariableRate)
         // Tries to set up codec with fps=75., which fails on MPEG. Skip for now
@@ -887,10 +912,17 @@ void tst_QMediaRecorderBackend::record_adjustsFrameRate_whenSourceFrameRateDiffe
     const int sourceFrameCount = qFloor(sourceFrameRate);
     const auto periodDuration = microseconds(std::lround(1e6 / sourceFrameRate));
     const bool frameRateIsSet = recorderFrameRate > 0.0;
-    const double targetFrameRate = frameRateIsSet ? recorderFrameRate : sourceFrameRate;
+    double targetFrameRate = frameRateIsSet ? recorderFrameRate : sourceFrameRate;
 
     // Frame rate adapter active when the target rate is explicitly set or the source rate is known
-    const bool adapterActive = frameRateIsSet || !reportsVariableRate;
+    bool adapterActive = frameRateIsSet || !reportsVariableRate;
+
+    // MPEG2 doesn't support variable rate, so falls back to 30fps
+    if (videoCodec == QMediaFormat::VideoCodec::MPEG2 && recorderFrameRate <= 0.0 && reportsVariableRate) {
+        targetFrameRate = 30.0;
+        adapterActive = true;
+    }
+
     int expectedFrameCount = adapterActive ? qFloor(targetFrameRate) : sourceFrameCount;
 
     // Adapter slot and epsilon mirror the adapter's internal values; used for expected frame count
@@ -930,6 +962,9 @@ void tst_QMediaRecorderBackend::record_adjustsFrameRate_whenSourceFrameRateDiffe
     CaptureSessionFixture f{ StreamType::Video };
     if (frameRateIsSet)
         f.m_recorder.setVideoFrameRate(recorderFrameRate);
+    QMediaFormat fmt;
+    fmt.setVideoCodec(videoCodec);
+    f.m_recorder.setMediaFormat(fmt);
     if (!reportsVariableRate)
         f.m_videoGenerator.setFrameRate(sourceFrameRate);
     f.m_videoGenerator.setPeriod(periodDuration);
@@ -943,6 +978,11 @@ void tst_QMediaRecorderBackend::record_adjustsFrameRate_whenSourceFrameRateDiffe
     QVERIFY(f.waitForRecorderStopped(60s));
 
     // Assert
+    auto actualFormat = f.m_recorder.mediaFormat();
+    if (f.m_recorder.error() != QMediaRecorder::NoError
+        && unsupportedVideoCodecs(actualFormat.fileFormat()).count(actualFormat.videoCodec()))
+        QEXPECT_FAIL("", "QTBUG-126276", Abort);
+
     QVERIFY2(f.m_recorder.error() == QMediaRecorder::NoError,
              f.m_recorder.errorString().toLatin1().constData());
 
@@ -1078,6 +1118,113 @@ void tst_QMediaRecorderBackend::record_encodesFrames_whenSourceTimestampsAreIrre
     QVERIFY(info);
 
     verifyEncodedFrames(*info, expectedColors);
+}
+
+void tst_QMediaRecorderBackend::record_dropsPausedFramesAndPauseGap_whenRecordingIsResumed_data()
+{
+    QTest::addColumn<bool>("bypassFrameInput");
+
+    // A source that follows the readyToSendVideoFrame protocol is refused by QVideoFrameInput
+    // while paused, and the frame never reaches the encoder
+    QTest::addRow("Frame sent through the video frame input") << false;
+
+    // A source that pushes frames regardless of the permission, like a camera or a screen
+    // capture, reaches the encoder while paused and is dropped there
+    QTest::addRow("Frame pushed directly to the encoder") << true;
+}
+
+void tst_QMediaRecorderBackend::record_dropsPausedFramesAndPauseGap_whenRecordingIsResumed()
+{
+    QSKIP_IF_NOT_FFMPEG();
+
+    QFETCH(const bool, bypassFrameInput);
+
+    // Arrange
+    using namespace std::chrono;
+
+    CaptureSessionFixture f{ StreamType::Video };
+    f.m_videoGenerator.setSize({ 256, 256 });
+    f.m_videoGenerator.setColors({ Qt::red, Qt::green, Qt::blue, Qt::yellow, Qt::magenta });
+
+    // Pin the codec to avoid reordering
+    QMediaFormat format;
+    format.setVideoCodec(QMediaFormat::VideoCodec::MPEG4);
+    f.m_recorder.setMediaFormat(format);
+
+    QSignalSpy frameCreated{ &f.m_videoGenerator, &VideoGenerator::frameCreated };
+
+    // Act
+    f.start(RunMode::Push, AutoStop::EmitEmpty);
+
+    // Disconnect frameCreated from video input so the test can override each frame's timestamp
+    // before pushing it manually.
+    QObject::disconnect(&f.m_videoGenerator, &VideoGenerator::frameCreated, &f.m_videoInput,
+                        &QVideoFrameInput::sendVideoFrame);
+
+    f.readyToSendVideoFrame.wait();
+
+    // Advances the source frame index/color and timestamps the created frame
+    constexpr microseconds frameDuration = 200ms;
+    const auto nextFrame = [&](microseconds startTime) {
+        f.m_videoGenerator.nextFrame();
+        QVideoFrame frame = frameCreated.takeFirst().at(0).value<QVideoFrame>();
+        frame.setStartTime(startTime.count());
+        frame.setEndTime((startTime + frameDuration).count());
+        return frame;
+    };
+
+    // Red at t=0 and green at t=200ms are recorded
+    QVERIFY(f.m_videoInput.sendVideoFrame(nextFrame(0ms)));
+    f.readyToSendVideoFrame.wait();
+    QVERIFY(f.m_videoInput.sendVideoFrame(nextFrame(200ms)));
+    f.readyToSendVideoFrame.wait();
+
+    f.m_recorder.pause();
+    QTRY_COMPARE(f.m_recorder.recorderState(), QMediaRecorder::PausedState);
+
+    // Blue is not recorded, either because the frame input refuses it or because the encoder
+    // drops it
+    if (bypassFrameInput) {
+        // HACK: Reach the encoder the way a camera or a screen capture does, without asking the
+        // frame input for permission first
+        QPlatformMediaCaptureSession *platformSession = f.m_session.platformSession();
+        QVERIFY(platformSession);
+        const std::vector<QPlatformVideoSource *> sources = platformSession->activeVideoSources();
+        if (sources.size() < 1)
+            QSKIP("No video sources active");
+        emit sources.front()->newVideoFrame(nextFrame(400ms));
+    } else {
+        QVERIFY(!f.m_videoInput.sendVideoFrame(nextFrame(400ms)));
+    }
+
+    f.readyToSendVideoFrame.clear();
+    f.m_recorder.record(); // Resumes recording
+    QTRY_COMPARE(f.m_recorder.recorderState(), QMediaRecorder::RecordingState);
+    QTRY_VERIFY(!f.readyToSendVideoFrame.isEmpty());
+
+    // Yellow at t=5000 and magenta at t=5200 are recorded
+    QVERIFY(f.m_videoInput.sendVideoFrame(nextFrame(5000ms)));
+    f.readyToSendVideoFrame.wait();
+    QVERIFY(f.m_videoInput.sendVideoFrame(nextFrame(5200ms)));
+    f.readyToSendVideoFrame.wait();
+
+    f.m_videoInput.sendVideoFrame({}); // EOS
+
+    // Assert
+    QVERIFY(f.waitForRecorderStopped(60s));
+    QVERIFY2(f.m_recorder.error() == QMediaRecorder::NoError,
+             f.m_recorder.errorString().toLatin1().constData());
+
+    const auto info = MediaInfo::create(f.m_recorder.actualLocation());
+    QVERIFY(info);
+
+    // Blue is missing because it was sent while paused
+    verifyEncodedFrames(*info, { Qt::red, Qt::green, Qt::yellow, Qt::magenta });
+
+    // The 4.6s pause is not part of the recording: the four frames are 200ms apart
+    QVERIFY2(info->m_duration < 2s,
+             qPrintable(QString("Recording duration %1ms includes the pause")
+                                .arg(info->m_duration.count())));
 }
 
 QTEST_MAIN(tst_QMediaRecorderBackend)

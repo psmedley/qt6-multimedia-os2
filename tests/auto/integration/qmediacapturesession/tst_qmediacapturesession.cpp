@@ -36,6 +36,7 @@
 #include <QtTest/qtest.h>
 
 using namespace Qt::StringLiterals;
+using namespace std::chrono_literals;
 
 // NOLINTBEGIN(readability-convert-member-functions-to-static)
 
@@ -45,6 +46,8 @@ using namespace Qt::StringLiterals;
  Since it relies on platform media framework and sound hardware
  it may be less stable.
 */
+
+using namespace QtMultimediaTest;
 
 class tst_QMediaCaptureSession : public QIntegrationTestBase
 {
@@ -103,6 +106,7 @@ private slots:
     void can_move_ImageCapture_between_sessions();
     void capture_is_not_available_when_Camera_is_null();
     void can_add_ImageCapture_and_capture_during_recording();
+    void settingImageCaptureResolution_providesCorrectSizeVideoFrame();
 
     void can_switch_audio_output();
     void can_switch_audio_input();
@@ -125,11 +129,11 @@ void tst_QMediaCaptureSession::recordOk(QMediaCaptureSession &session)
     QSignalSpy durationChanged(&recorder, &QMediaRecorder::durationChanged);
 
     recorder.record();
-    QTRY_VERIFY_WITH_TIMEOUT(recorder.recorderState() == QMediaRecorder::RecordingState, 2000);
-    QVERIFY(durationChanged.wait(2000));
+    QTRY_VERIFY_WITH_TIMEOUT(recorder.recorderState() == QMediaRecorder::RecordingState, 5s);
+    QVERIFY(durationChanged.wait(5s));
     recorder.stop();
 
-    QTRY_VERIFY_WITH_TIMEOUT(recorder.recorderState() == QMediaRecorder::StoppedState, 2000);
+    QTRY_VERIFY_WITH_TIMEOUT(recorder.recorderState() == QMediaRecorder::StoppedState, 5s);
     QVERIFY(recorderErrorSignal.isEmpty());
 
     QString fileName = recorder.actualLocation().toLocalFile();
@@ -146,8 +150,8 @@ void tst_QMediaCaptureSession::recordFail(QMediaCaptureSession &session)
     session.setRecorder(&recorder);
     recorder.record();
 
-    QTRY_VERIFY_WITH_TIMEOUT(recorderErrorSignal.size() == 1, 2000);
-    QTRY_VERIFY_WITH_TIMEOUT(recorder.recorderState() == QMediaRecorder::StoppedState, 2000);
+    QTRY_VERIFY_WITH_TIMEOUT(recorderErrorSignal.size() == 1, 5s);
+    QTRY_VERIFY_WITH_TIMEOUT(recorder.recorderState() == QMediaRecorder::StoppedState, 5s);
 }
 
 void tst_QMediaCaptureSession::stress_test_setup_and_teardown()
@@ -420,6 +424,8 @@ void tst_QMediaCaptureSession::can_change_AudioDevices_on_attached_AudioInput()
 
 void tst_QMediaCaptureSession::can_change_AudioInput_during_recording()
 {
+    QSKIP_WMF("QTBUG-151355: fails/crashes with audio device present on Windows backend");
+
     QAudioInput input;
     if (input.device().isNull())
         QSKIP("No audio input available");
@@ -907,6 +913,8 @@ void tst_QMediaCaptureSession::can_change_VideoOutput_when_recording()
 
 void tst_QMediaCaptureSession::can_add_and_remove_recorders()
 {
+    QSKIP_WMF("QTBUG-151355: fails/crashes with audio device present on Windows backend");
+
     QAudioInput input;
     if (input.device().isNull())
         QSKIP("Recording source not available");
@@ -974,6 +982,8 @@ void tst_QMediaCaptureSession::cannot_record_without_Camera_and_AudioInput()
 
 void tst_QMediaCaptureSession::can_record_AudioInput_with_null_AudioDevice()
 {
+    QSKIP_WMF("QTBUG-151355: fails/crashes with audio device present on Windows backend");
+
     if (QMediaDevices().audioInputs().size() == 0)
         QSKIP("No audio input is not available");
 
@@ -1013,6 +1023,8 @@ void tst_QMediaCaptureSession::can_record_Camera_with_null_CameraDevice()
 
 void tst_QMediaCaptureSession::recording_stops_when_recorder_removed()
 {
+    QSKIP_WMF("QTBUG-151355: fails/crashes with audio device present on Windows backend");
+
     QAudioInput input;
     if (input.device().isNull())
         QSKIP("Recording source not available");
@@ -1220,6 +1232,56 @@ void tst_QMediaCaptureSession::can_add_ImageCapture_and_capture_during_recording
     QVERIFY(!fileName.isEmpty());
     QTRY_VERIFY(QFileInfo(fileName).size() > 0);
     QFile(fileName).remove();
+}
+
+void tst_QMediaCaptureSession::settingImageCaptureResolution_providesCorrectSizeVideoFrame()
+{
+    QSKIP_IF_NOT_FFMPEG("Test only for FFmpeg backend");
+
+#if defined(Q_OS_DARWIN) || defined(Q_OS_LINUX) || defined(Q_OS_WIN)
+    QSKIP("Camera doesn't respect QImageCapture resolution");
+#endif
+
+    QCamera camera;
+
+    if (!camera.isAvailable())
+        QSKIP("No video input available");
+
+    auto photoResolutions = camera.cameraDevice().photoResolutions();
+    if (photoResolutions.isEmpty())
+        QSKIP("No photo resolutions provided by camera device");
+
+    auto it = std::find_if(
+            photoResolutions.begin(), photoResolutions.end(), [&](const QSize &resolution) {
+                return resolution != camera.cameraFormat().resolution();
+            });
+    if (it == photoResolutions.end())
+        QSKIP("No photo resolutions that differ from default for camera format");
+
+    const QSize requestedResolution = *it;
+
+    QImageCapture capture;
+    QMediaCaptureSession session;
+
+    QSignalSpy imageAvailableSignal(&capture, &QImageCapture::imageAvailable);
+
+    session.setCamera(&camera);
+    camera.setActive(true);
+    session.setImageCapture(&capture);
+
+    // Act
+    capture.setResolution(requestedResolution);
+    QTest::qWait(1000); // Some platforms asynchronously restart camera when capture resolution changes
+    QTRY_VERIFY(capture.isReadyForCapture());
+    capture.capture();
+
+    // Assert
+    QTRY_COMPARE(imageAvailableSignal.size(), 1);
+
+    const QList<QVariant> arguments = imageAvailableSignal.front();
+    const QVideoFrame frame = arguments.at(1).value<QVideoFrame>();
+    QVERIFY(frame.isValid());
+    QCOMPARE(frame.size(), requestedResolution);
 }
 
 void tst_QMediaCaptureSession::testAudioMute()

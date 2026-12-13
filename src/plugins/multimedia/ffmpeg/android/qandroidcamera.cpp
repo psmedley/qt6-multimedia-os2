@@ -25,6 +25,7 @@
 #include <QtMultimedia/qmediaformat.h>
 #include <QtMultimedia/qmediadevices.h>
 #include <QtMultimedia/private/qcameradevice_p.h>
+#include <QtMultimedia/private/qmultimediautils_p.h>
 #include <QtMultimedia/private/qvideoframe_p.h>
 #include <QtMultimedia/private/qvideoframeconverter_p.h>
 #include <QtMultimedia/private/qvideotexturehelper_p.h>
@@ -256,14 +257,17 @@ void QAndroidCamera::frameAvailable(QJniObject image, bool takePhoto)
     if (m_waitingForFirstFrame) {
         m_waitingForFirstFrame = false;
         setState(State::Started);
+        // Apply a still resolution changed during startup
+        QMetaObject::invokeMethod(this, &QAndroidCamera::applyStillResolution,
+                                  Qt::QueuedConnection);
     }
 
     videoFrame.setMirrored(m_cameraDevice.position() == QCameraDevice::Position::FrontFace);
 
     if (!takePhoto)
-        emit newVideoFrame(videoFrame);
+        Q_EMIT newVideoFrame(videoFrame);
     else
-        emit onStillPhotoCaptured(videoFrame);
+        Q_EMIT onStillPhotoCaptured(videoFrame);
 }
 
 QtVideo::Rotation QAndroidCamera::rotation() const
@@ -307,6 +311,7 @@ QtVideo::Rotation QAndroidCamera::rotation() const
 
 void QAndroidCamera::setActive(bool active)
 {
+    Q_ASSERT(thread()->isCurrentThread());
     if (isActive() == active)
         return;
 
@@ -315,49 +320,51 @@ void QAndroidCamera::setActive(bool active)
         return;
     }
 
-    if (active && checkCameraPermission()) {
-        QWriteLocker locker(rwLock);
-        int width = m_cameraFormat.resolution().width();
-        int height = m_cameraFormat.resolution().height();
-
-        if (width < 0 || height < 0) {
-            m_cameraFormat = getDefaultCameraFormat(m_cameraDevice);
-            width = m_cameraFormat.resolution().width();
-            height = m_cameraFormat.resolution().height();
-        }
-
-        width = FFALIGN(width, 16);
-        height = FFALIGN(height, 16);
-
-        setState(State::WaitingOpen);
-        g_qcameras->insert(QString::fromUtf8(m_cameraDevice.id()), this);
-
-        // Create frameFactory when ImageReader is created;
-        m_frameFactory = QAndroidVideoFrameFactory::create();
-
-        // this should use the camera format.
-        // but there is only 2 fully supported formats on android - JPG and YUV420P
-        // and JPEG is not supported for encoding in FFmpeg, so it's locked for YUV for now.
-        const static int imageFormat =
-                QJniObject::getStaticField<QtJniTypes::ImageFormat, jint>("YUV_420_888");
-        m_jniCamera.callMethod<void>("prepareCamera", jint(width), jint(height),
-                                     jint(imageFormat), jint(m_cameraFormat.minFrameRate()),
-                                     jint(m_cameraFormat.maxFrameRate()));
-
-        bool canOpen = m_jniCamera.callMethod<jboolean>(
-                "open",
-                QJniObject::fromString(QString::fromUtf8(m_cameraDevice.id())).object<jstring>());
-
-        if (!canOpen) {
-            g_qcameras->remove(QString::fromUtf8(m_cameraDevice.id()));
-            setState(State::Closed);
-            updateError(QCamera::CameraError,
-                        QString(u"Failed to start camera: ").append(m_cameraDevice.description()));
-        }
-    } else {
+    if (!active || !checkCameraPermission()) {
         m_jniCamera.callMethod<void>("stopAndClose");
         m_jniCamera.callMethod<void>("clearSurfaces");
         setState(State::Closed);
+        return;
+    }
+
+    QWriteLocker locker(rwLock);
+    QString cameraId = QString::fromUtf8(m_cameraDevice.id());
+    int width = m_cameraFormat.resolution().width();
+    int height = m_cameraFormat.resolution().height();
+
+    if (width < 0 || height < 0) {
+        m_cameraFormat = getDefaultCameraFormat(m_cameraDevice);
+        width = m_cameraFormat.resolution().width();
+        height = m_cameraFormat.resolution().height();
+    }
+
+    m_videoResolution = { FFALIGN(width, 16), FFALIGN(height, 16) };
+    m_stillReaderSize = stillResolution();
+
+    setState(State::WaitingOpen);
+    g_qcameras->insert(cameraId, this);
+
+    // Create frameFactory when ImageReader is created;
+    m_frameFactory = QAndroidVideoFrameFactory::create();
+
+    // Most supported format combination for ImageReaders in a session is YUV_420_888 for
+    // preview/video, and JPEG for stills
+    // TODO: Set session combinations based on device capabilities:
+    // https://developer.android.com/reference/android/hardware/camera2/CameraDevice#regular-capture
+    m_jniCamera.callMethod<void>("prepareCamera", static_cast<jint>(m_videoResolution.width()),
+                                 static_cast<jint>(m_videoResolution.height()),
+                                 static_cast<jint>(m_cameraFormat.minFrameRate()),
+                                 static_cast<jint>(m_cameraFormat.maxFrameRate()),
+                                 static_cast<jint>(m_stillReaderSize.width()),
+                                 static_cast<jint>(m_stillReaderSize.height()));
+
+    bool canOpen = m_jniCamera.callMethod<jboolean>("open", cameraId);
+
+    if (!canOpen) {
+        g_qcameras->remove(cameraId);
+        setState(State::Closed);
+        updateError(QCamera::CameraError,
+                    QString(u"Failed to start camera: ").append(m_cameraDevice.description()));
     }
 }
 
@@ -394,7 +401,7 @@ void QAndroidCamera::setState(QAndroidCamera::State newState)
         m_state = State::WaitingStart;
 
     if (wasActive != isActive())
-        emit activeChanged(isActive());
+        Q_EMIT activeChanged(isActive());
 }
 
 bool QAndroidCamera::setCameraFormat(const QCameraFormat &format)
@@ -408,11 +415,7 @@ bool QAndroidCamera::setCameraFormat(const QCameraFormat &format)
 
     m_cameraFormat = chosenFormat;
 
-    if (isActive()) {
-        // Restart the camera to set new camera format
-        setActive(false);
-        setActive(true);
-    }
+    restartCamera();
 
     return true;
 }
@@ -537,6 +540,46 @@ void QAndroidCamera::cleanCameraCharacteristics()
     m_supportedFocusModes.clear();
 
     supportedFeaturesChanged({});
+}
+
+QSize QAndroidCamera::stillResolution() const
+{
+    if (m_requestedStillResolution.isEmpty())
+        return m_videoResolution; // Not set, will use video resolution
+
+    const QList<QSize> photoResolutions = m_cameraDevice.photoResolutions();
+
+    // Use as-is with empty list, might fail
+    if (photoResolutions.isEmpty() || photoResolutions.contains(m_requestedStillResolution))
+        return m_requestedStillResolution;
+
+    return qClosestSupportedResolution(m_requestedStillResolution, photoResolutions);
+}
+
+// Restart camera now, must be called from owning thread
+void QAndroidCamera::restartCamera()
+{
+    if (!isActive())
+        return;
+
+    setActive(false);
+    setActive(true);
+}
+
+// Queue a camera restart, can be called from a background Java thread
+void QAndroidCamera::queueCameraRestart()
+{
+    if (m_restartPending.exchange(true))
+        return;
+
+    // NOTE: Queued on event loop to avoid re-entering onVideoSourceChanged
+    QMetaObject::invokeMethod(
+            this,
+            [this]() {
+                m_restartPending = false;
+                restartCamera(); // No-op if inactive
+            },
+            Qt::QueuedConnection);
 }
 
 void QAndroidCamera::setFocusDistance(float distance)
@@ -697,6 +740,13 @@ void QAndroidCamera::onCaptureSessionConfigureFailed()
 }
 
 // Called by Java-side processing background thread.
+// The session rebuilt for a new still reader size failed. Fall back to a full restart.
+void QAndroidCamera::onStillReaderSwapFailed()
+{
+    queueCameraRestart();
+}
+
+// Called by Java-side processing background thread.
 void QAndroidCamera::onCameraOpened()
 {
     bool canStart = m_jniCamera.callMethod<jboolean>("createSession");
@@ -741,6 +791,38 @@ void QAndroidCamera::updateExif(const QString &filename)
     m_jniCamera.callMethod<void>("saveExifToFile", QJniObject::fromString(filename).object<jstring>());
 }
 
+void QAndroidCamera::setStillCaptureResolution(QSize resolution)
+{
+    Q_ASSERT(thread()->isCurrentThread());
+
+    if (resolution != m_requestedStillResolution && !resolution.isEmpty()
+        && m_cameraDevice.photoResolutions().isEmpty()) {
+        qCWarning(qLCAndroidCamera) << "Image capture resolution set to" << resolution
+                                    << "while list of valid photo resolutions is empty. Image "
+                                       "capture can fail if resolution is not supported by device.";
+    }
+    m_requestedStillResolution = resolution;
+    applyStillResolution();
+}
+
+void QAndroidCamera::applyStillResolution()
+{
+    Q_ASSERT(thread()->isCurrentThread());
+
+    const QSize newSize = stillResolution();
+    // Not started: the next start uses the new size or re-runs this, see frameAvailable()
+    if (!isActive() || m_stillReaderSize == newSize)
+        return;
+
+    if (m_jniCamera.callMethod<jboolean>("updateStillImageReader", newSize.width(),
+                                         newSize.height())) {
+        m_stillReaderSize = newSize;
+        return;
+    }
+
+    queueCameraRestart();
+}
+
 void QAndroidCamera::onCaptureSessionFailed(int reason, long frameNumber)
 {
     Q_UNUSED(frameNumber);
@@ -756,7 +838,7 @@ void QAndroidCamera::onStillPhotoCaptureFailed()
 {
     // TODO: Emit a more descriptive error signal. At the time of writing, there is no
     // suitable QImageCapture::Error enumerator for this scenario.
-    emit onImageCaptureFailed(
+    Q_EMIT onImageCaptureFailed(
         QImageCapture::Error::ResourceError,
         QStringLiteral("Unknown error"));
 }
@@ -849,6 +931,16 @@ static void onCaptureSessionConfigureFailed(JNIEnv *env, jobject obj, jstring ca
 }
 Q_DECLARE_JNI_NATIVE_METHOD(onCaptureSessionConfigureFailed)
 
+static void onStillReaderSwapFailed(JNIEnv *env, jobject obj, jstring cameraId)
+{
+    Q_UNUSED(env);
+    Q_UNUSED(obj);
+    GET_CAMERA(cameraId);
+
+    camera->onStillReaderSwapFailed();
+}
+Q_DECLARE_JNI_NATIVE_METHOD(onStillReaderSwapFailed)
+
 static void onSessionActive(JNIEnv *env, jobject obj, jstring cameraId)
 {
     Q_UNUSED(env);
@@ -899,6 +991,7 @@ bool QFFmpeg::QAndroidCamera::registerNativeMethods()
             Q_JNI_NATIVE_METHOD(onCameraError),
             Q_JNI_NATIVE_METHOD(onCaptureSessionConfigured),
             Q_JNI_NATIVE_METHOD(onCaptureSessionConfigureFailed),
+            Q_JNI_NATIVE_METHOD(onStillReaderSwapFailed),
             Q_JNI_NATIVE_METHOD(onCaptureSessionFailed),
             Q_JNI_NATIVE_METHOD(onPreviewFrameAvailable),
             Q_JNI_NATIVE_METHOD(onStillPhotoAvailable),

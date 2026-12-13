@@ -15,6 +15,8 @@ import android.hardware.camera2.CameraManager;
 import android.hardware.camera2.CaptureFailure;
 import android.hardware.camera2.CaptureResult;
 import android.hardware.camera2.CaptureRequest;
+import android.hardware.camera2.params.OutputConfiguration;
+import android.hardware.camera2.params.SessionConfiguration;
 import android.media.Image;
 import android.media.ImageReader;
 import android.os.Handler;
@@ -55,6 +57,9 @@ class QtCamera2 {
     ImageReader mStillPhotoImageReader = null;
     CameraManager mCameraManager;
     CameraCaptureSession mCaptureSession;
+    // Callback of the session being created or active. Events from callbacks of replaced
+    // sessions are ignored, see CameraCaptureSessionStateCallback.
+    volatile CameraCaptureSessionStateCallback mCurrentSessionCallback;
     CaptureRequest.Builder mPreviewRequestBuilder;
     CaptureRequest mPreviewRequest;
     String mCameraId;
@@ -67,9 +72,28 @@ class QtCamera2 {
     // It also acts as the mutex for these variables.
     // All access to these variables must happen after locking the instance.
     class SyncedMembers {
-        boolean mIsStarted = false;
+        // Idle -> Started: start(). Started <-> Capturing: still photo begins/ends.
+        // Idle/Started -> Reconfiguring: session rebuilt for a new still size, start() returns it
+        // to Started, a failure to Idle. Anything -> Idle: stopAndClose().
+        enum State { Idle, Started, Capturing, Reconfiguring }
+        State mState = State.Idle;
 
-        boolean mIsTakingStillPhoto = false;
+        // A still photo requested while reconfiguring runs once the session is configured.
+        boolean mStillCaptureDeferred = false;
+
+        // Preview is running, settings are applied to it directly
+        boolean isStarted() {
+            return mState == State.Started || mState == State.Capturing;
+        }
+
+        boolean isTakingStillPhoto() {
+            return mState == State.Capturing;
+        }
+
+        void endStillPhoto() {
+            if (mState == State.Capturing)
+                mState = State.Started;
+        }
 
         private CameraSettings mCameraSettings = new CameraSettings();
     }
@@ -100,8 +124,8 @@ class QtCamera2 {
 
     native void onCaptureSessionConfigured(String cameraId);
     native void onCaptureSessionConfigureFailed(String cameraId);
+    native void onStillReaderSwapFailed(String cameraId);
 
-    CameraCaptureSessionStateCallback mCaptureStateCallback = new CameraCaptureSessionStateCallback(this);
 
     native void onSessionActive(String cameraId);
     native void onSessionClosed(String cameraId);
@@ -195,10 +219,13 @@ class QtCamera2 {
                     // Remember current used camera ID, because stopAndClose will clear the value
                     String cameraId = mCameraId;
                     stopAndClose();
-                    addImageReader(
-                        mPreviewImageReader.getWidth(),
-                        mPreviewImageReader.getHeight(),
-                        mPreviewImageReader.getImageFormat());
+                    // Re-register surfaces
+                    addPreviewImageReader(mPreviewImageReader.getWidth(),
+                                          mPreviewImageReader.getHeight());
+                    if (mStillPhotoImageReader != null) {
+                        addStillImageReader(mStillPhotoImageReader.getWidth(),
+                                            mStillPhotoImageReader.getHeight());
+                    }
                     open(cameraId);
                 }
             }
@@ -206,28 +233,94 @@ class QtCamera2 {
     };
 
     @UsedFromNativeCode
-    void prepareCamera(int width, int height, int format, int minFps, int maxFps) {
-
-        addImageReader(width, height, format);
+    void prepareCamera(int width, int height, int minFps, int maxFps, int stillWidth, int stillHeight) {
+        addPreviewImageReader(width, height);
         setFrameRate(minFps, maxFps);
+        addStillImageReader(stillWidth, stillHeight);
     }
 
-    private void addImageReader(int width, int height, int format) {
-
+    private void addPreviewImageReader(int width, int height) {
         if (mPreviewImageReader != null)
             removeSurface(mPreviewImageReader.getSurface());
 
-        if (mStillPhotoImageReader != null)
-            removeSurface(mStillPhotoImageReader.getSurface());
-
-        mPreviewImageReader = ImageReader.newInstance(width, height, format, MaxNumberFrames);
+        mPreviewImageReader =
+                ImageReader.newInstance(width, height, ImageFormat.YUV_420_888, MaxNumberFrames);
         mPreviewImageReader.setOnImageAvailableListener(mOnPreviewImageAvailableListener, mBackgroundHandler);
         addSurface(mPreviewImageReader.getSurface());
+    }
+
+    void addStillImageReader(int width, int height) {
+        if (mStillPhotoImageReader != null)
+            removeSurface(mStillPhotoImageReader.getSurface());
 
         mStillPhotoImageReader =
                 ImageReader.newInstance(width, height, ImageFormat.JPEG, MaxNumberFrames);
         mStillPhotoImageReader.setOnImageAvailableListener(mOnStillPhotoAvailableListener, mBackgroundHandler);
         addSurface(mStillPhotoImageReader.getSurface());
+    }
+
+    // Swaps the still ImageReader and rebuilds the session, keeping the camera open. Runs on the
+    // background handler so it can't interleave with session callbacks. Failure is reported
+    // through onStillReaderSwapFailed.
+    @UsedFromNativeCode
+    boolean updateStillImageReader(int width, int height) {
+        final Handler handler = mBackgroundHandler;
+        if (mCameraDevice == null || mStillPhotoImageReader == null || handler == null)
+            return false;
+
+        synchronized (mSyncedMembers) {
+            if (mSyncedMembers.isTakingStillPhoto())
+                return false;
+            mSyncedMembers.mState = SyncedMembers.State.Reconfiguring;
+        }
+
+        return handler.post(() -> {
+            if (mCameraDevice == null || mStillPhotoImageReader == null)
+                return; // Closed in the meantime
+
+            mCurrentSessionCallback = null;
+            if (mCaptureSession != null) {
+                mCaptureSession.close();
+                mCaptureSession = null;
+            }
+
+            // Not closed: native code may still hold its Images. GC releases it once they're gone.
+            mStillPhotoImageReader.setOnImageAvailableListener(null, null);
+            addStillImageReader(width, height);
+
+            if (!createSession())
+                onSessionConfigureFailed();
+        });
+    }
+
+    // Called on the background thread when configuring the session failed.
+    void onSessionConfigureFailed() {
+        final boolean isStillReaderSwap;
+        synchronized (mSyncedMembers) {
+            isStillReaderSwap = mSyncedMembers.mState == SyncedMembers.State.Reconfiguring;
+        }
+        if (isStillReaderSwap)
+            onStillReaderSwapFailed(mCameraId);
+        else
+            onCaptureSessionConfigureFailed(mCameraId);
+        onSessionReconfigured(false);
+    }
+
+    // Called on the background thread. Runs the deferred still capture, if any.
+    void onSessionReconfigured(boolean success) {
+        final boolean captureDeferred;
+        synchronized (mSyncedMembers) {
+            if (mSyncedMembers.mState == SyncedMembers.State.Reconfiguring)
+                mSyncedMembers.mState = SyncedMembers.State.Idle;
+            captureDeferred = mSyncedMembers.mStillCaptureDeferred;
+            mSyncedMembers.mStillCaptureDeferred = false;
+        }
+        if (!captureDeferred)
+            return;
+        if (success)
+            beginStillPhotoCapture();
+        else
+            onStillPhotoCaptureFailed(mCameraId);
     }
 
     private void setFrameRate(int minFrameRate, int maxFrameRate) {
@@ -261,9 +354,15 @@ class QtCamera2 {
             return false;
 
         try {
-            // TODO: This API is deprecated and we should transition to the more modern method
-            // overload. See QTBUG-134750.
-            mCameraDevice.createCaptureSession(mTargetSurfaces, mCaptureStateCallback, mBackgroundHandler);
+            List<OutputConfiguration> outputs = new ArrayList<>(mTargetSurfaces.size());
+            for (Surface surface : mTargetSurfaces)
+                outputs.add(new OutputConfiguration(surface));
+
+            mCurrentSessionCallback = new CameraCaptureSessionStateCallback(this);
+            SessionConfiguration config = new SessionConfiguration(
+                    SessionConfiguration.SESSION_REGULAR, outputs,
+                    mBackgroundHandler::post, mCurrentSessionCallback);
+            mCameraDevice.createCaptureSession(config);
             return true;
         } catch (Exception exception) {
             Log.w(LOG_TAG, "Failed to create a capture session:" + exception);
@@ -282,7 +381,8 @@ class QtCamera2 {
         try {
             synchronized (mSyncedMembers) {
                 setRepeatingRequestToPreview();
-                mSyncedMembers.mIsStarted = true;
+                if (!mSyncedMembers.isTakingStillPhoto())
+                    mSyncedMembers.mState = SyncedMembers.State.Started;
             }
             return true;
         } catch (CameraAccessException exception) {
@@ -302,7 +402,7 @@ class QtCamera2 {
 
         synchronized (mSyncedMembers) {
             try {
-                if (mSyncedMembers.mIsTakingStillPhoto)
+                if (mSyncedMembers.isTakingStillPhoto() || mSyncedMembers.mStillCaptureDeferred)
                     abortedStillPhotoCameraId = mCameraId;
                 if (null != mCaptureSession) {
                     mCaptureSession.close();
@@ -319,8 +419,8 @@ class QtCamera2 {
             } catch (Exception exception) {
                 Log.w(LOG_TAG, "Failed to stop and close:" + exception);
             }
-            mSyncedMembers.mIsStarted = false;
-            mSyncedMembers.mIsTakingStillPhoto = false;
+            mSyncedMembers.mState = SyncedMembers.State.Idle;
+            mSyncedMembers.mStillCaptureDeferred = false;
         }
 
         if (abortedStillPhotoCameraId != null)
@@ -377,8 +477,14 @@ class QtCamera2 {
     //      capture commands all over again as if we are using QCamera::FlashModeOn.
     @UsedFromNativeCode
     void beginStillPhotoCapture() {
+        boolean abortCapture = false;
         synchronized (mSyncedMembers) {
-            if (mSyncedMembers.mIsTakingStillPhoto) {
+            if (mSyncedMembers.mState == SyncedMembers.State.Reconfiguring
+                    || mSyncedMembers.mStillCaptureDeferred) {
+                mSyncedMembers.mStillCaptureDeferred = true;
+                return;
+            }
+            if (mSyncedMembers.isTakingStillPhoto()) {
                 // Queuing multiple still photos is not implemented.
                 // TODO: We might have to signal to QImageCapture here that capturing failed.
                 Log.w(
@@ -388,6 +494,18 @@ class QtCamera2 {
                     "developer bug.");
                 return;
             }
+
+            if (!mSyncedMembers.isStarted()) {
+                Log.w(LOG_TAG, "Can't begin still photo capture, camera is not started");
+                abortCapture = true;
+            } else {
+                mSyncedMembers.mState = SyncedMembers.State.Capturing;
+            }
+        }
+
+        if (abortCapture) {
+            onStillPhotoCaptureFailed(mCameraId);
+            return;
         }
 
         final CameraSettings cameraSettings = atomicCameraSettingsCopy();
@@ -396,6 +514,9 @@ class QtCamera2 {
         } catch (Exception e) {
             Log.w(LOG_TAG, "Failed to begin still photo capture: " + e);
             e.printStackTrace();
+            synchronized (mSyncedMembers) {
+                mSyncedMembers.endStillPhoto();
+            }
             onStillPhotoCaptureFailed(mCameraId);
             // TODO: Try to go back to previewing if applicable. If that fails too, shut down
             // camera session and report QCamera as inactive.
@@ -452,14 +573,7 @@ class QtCamera2 {
         }
 
         // TODO: We should have a callback here that can track if still photo fails
-        mCaptureSession.capture(
-            requestBuilder.build(),
-            null,
-            mBackgroundHandler);
-
-        synchronized (mSyncedMembers) {
-            mSyncedMembers.mIsTakingStillPhoto = true;
-        }
+        mCaptureSession.capture(requestBuilder.build(), null, mBackgroundHandler);
     }
 
     @UsedFromNativeCode
@@ -499,7 +613,7 @@ class QtCamera2 {
         synchronized (mSyncedMembers) {
             mSyncedMembers.mCameraSettings.mZoomFactor = factor;
 
-            if (!mSyncedMembers.mIsStarted) {
+            if (!mSyncedMembers.isStarted()) {
                 // Camera capture has not begun. Zoom will be applied during start().
                 return;
             }
@@ -510,7 +624,7 @@ class QtCamera2 {
             applyZoomSettingsToRequestBuilder(mPreviewRequestBuilder, factor);
             mPreviewRequest = mPreviewRequestBuilder.build();
 
-            if (mSyncedMembers.mIsTakingStillPhoto) {
+            if (mSyncedMembers.isTakingStillPhoto()) {
                 // Don't set any request if we are in the middle of taking a still photo.
                 // The setting will be applied to the preview after the still photo routine is done.
                 return;
@@ -569,7 +683,7 @@ class QtCamera2 {
 
             // If the camera is not in the started state yet, we skip activating focus-mode here.
             // Instead it will get applied when the camera is initialized.
-            if (!mSyncedMembers.mIsStarted)
+            if (!mSyncedMembers.isStarted())
                 return;
 
             applyFocusSettingsToCaptureRequestBuilder(
@@ -578,7 +692,7 @@ class QtCamera2 {
                 false);
             mPreviewRequest = mPreviewRequestBuilder.build();
 
-            if (mSyncedMembers.mIsTakingStillPhoto) {
+            if (mSyncedMembers.isTakingStillPhoto()) {
                 // Don't set any request if we are in the middle of taking a still photo.
                 // The setting will be applied to the preview after the still photo routine is done.
                 return;
@@ -631,7 +745,7 @@ class QtCamera2 {
 
             // If the camera is not in the started state yet, we skip applying any camera-controls
             // here. It will get applied once the camera is ready.
-            if (!mSyncedMembers.mIsStarted)
+            if (!mSyncedMembers.isStarted())
                 return;
 
             // If we are currently in QCamera::FocusModeManual, we apply the focus distance
@@ -644,7 +758,7 @@ class QtCamera2 {
 
                 mPreviewRequest = mPreviewRequestBuilder.build();
 
-                if (mSyncedMembers.mIsTakingStillPhoto) {
+                if (mSyncedMembers.isTakingStillPhoto()) {
                     // Don't set any request if we are in the middle of taking a still photo.
                     // The setting will be applied to the preview after the still photo routine is done.
                     return;
@@ -673,11 +787,11 @@ class QtCamera2 {
         synchronized (mSyncedMembers) {
             mSyncedMembers.mCameraSettings.mTorchMode = getTorchModeValue(torchMode);
 
-            if (mSyncedMembers.mIsStarted) {
+            if (mSyncedMembers.isStarted()) {
                 mPreviewRequestBuilder.set(CaptureRequest.FLASH_MODE, mSyncedMembers.mCameraSettings.mTorchMode);
                 mPreviewRequest = mPreviewRequestBuilder.build();
 
-                if (mSyncedMembers.mIsTakingStillPhoto) {
+                if (mSyncedMembers.isTakingStillPhoto()) {
                     // Don't set any request if we are in the middle of taking a still photo.
                     // The setting will be applied to the preview after the still photo routine is done.
                     return;

@@ -4,19 +4,17 @@
 #include "qaudioengine.h"
 #include "qaudioengine_p.h"
 
-#include <QtMultimedia/private/qmultimedia_ranges_p.h>
 #include <QtSpatialAudio/private/qaudioengine_threaded_p.h>
 #include <QtSpatialAudio/private/qaudioengine_withplayer_p.h>
 #include <QtSpatialAudio/private/qaudioroom_p.h>
-#include <QtCore/qspan.h>
-
 #include <QtMultimedia/qaudiosink.h>
 #include <QtMultimedia/qmediadevices.h>
 #include <QtMultimedia/private/qaudiosystem_p.h>
+#include <QtMultimedia/private/qmultimedia_ranges_p.h>
 #include <QtMultimedia/private/qplatformaudiodevices_p.h>
 #include <QtMultimedia/private/qplatformmediaintegration_p.h>
-
-#include <q20vector.h>
+#include <QtCore/q20vector.h>
+#include <QtCore/qspan.h>
 
 #include <resonance_audio.h>
 
@@ -42,7 +40,7 @@ void QAudioEnginePrivate::setDistanceScale(float scale)
         return;
     m_distanceScale = scale;
     Q_Q(QAudioEngine);
-    emit q->distanceScaleChanged();
+    Q_EMIT q->distanceScaleChanged();
 }
 
 float QAudioEnginePrivate::distanceScale() const
@@ -57,7 +55,7 @@ void QAudioEnginePrivate::setMasterVolume(float volume)
     m_masterVolume = volume;
     resonanceAudio->api->SetMasterVolume(volume);
     Q_Q(QAudioEngine);
-    emit q->masterVolumeChanged();
+    Q_EMIT q->masterVolumeChanged();
 }
 
 float QAudioEnginePrivate::masterVolume() const
@@ -104,7 +102,7 @@ void QAudioEnginePrivate::setOutputMode(QAudioEngine::OutputMode mode)
     resonanceAudio->api->SetStereoSpeakerMode(mode != QAudioEngine::Headphone);
 
     Q_Q(QAudioEngine);
-    emit q->outputModeChanged();
+    Q_EMIT q->outputModeChanged();
 }
 
 QAudioEngine::OutputMode QAudioEnginePrivate::outputMode() const

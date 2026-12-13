@@ -71,7 +71,6 @@ QSoundEffectPrivate *makeSoundEffectPrivate(QSoundEffect *fx, const QAudioDevice
     \nativetype QSoundEffect
     \brief The SoundEffect type provides a way to play sound effects in QML.
 
-    \inmodule QtMultimedia
     \ingroup multimedia_qml
     \ingroup multimedia_audio_qml
     \inqmlmodule QtMultimedia
@@ -183,7 +182,7 @@ void QSoundEffect::setSource(const QUrl &url)
 
     d->resolveAndSetSource(url, *QSampleCache::instance());
 
-    emit sourceChanged();
+    Q_EMIT sourceChanged();
 }
 
 /*!
@@ -242,7 +241,7 @@ void QSoundEffect::setLoopCount(int loopCount)
     }
 
     if (d->setLoopCount(loopCount))
-        emit loopCountChanged();
+        Q_EMIT loopCountChanged();
 }
 
 /*!
@@ -263,7 +262,7 @@ void QSoundEffect::setAudioDevice(const QAudioDevice &device)
     qCDebug(qLcSoundEffect) << this << "setAudioDevice:" << device.description();
 
     if (d->setAudioDevice(device))
-        emit audioDeviceChanged();
+        Q_EMIT audioDeviceChanged();
 }
 
 /*!
@@ -330,7 +329,7 @@ void QSoundEffect::setVolume(float volume)
 {
     Q_D(QSoundEffect);
     if (d->setVolume(volume))
-        emit volumeChanged();
+        Q_EMIT volumeChanged();
 }
 
 /*!
@@ -363,7 +362,7 @@ void QSoundEffect::setMuted(bool muted)
 {
     Q_D(QSoundEffect);
     if (d->setMuted(muted))
-        emit mutedChanged();
+        Q_EMIT mutedChanged();
 }
 
 /*!

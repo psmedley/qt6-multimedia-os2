@@ -1,11 +1,10 @@
 // Copyright (C) 2025 The Qt Company Ltd.
 // SPDX-License-Identifier: LicenseRef-Qt-Commercial OR GPL-3.0-only
 
-#include <QtGui/QGuiApplication>
-
-#include <QtQml/QQmlApplicationEngine>
-
 #include "qtmultimediaprivateqmlhelper.h"
+
+#include <QtQml/qqmlapplicationengine.h>
+#include <QtGui/qguiapplication.h>
 
 int main(int argc, char *argv[])
 {
@@ -15,9 +14,8 @@ int main(int argc, char *argv[])
     QCoreApplication::setOrganizationName("QtProject");
     QCoreApplication::setApplicationName("qml-camera-advanced");
 
-    // Apply any backend the user picked in a previous session before the media integration is
-    // initialized. Must happen before any QtMultimedia usage.
-    QtMultimediaPrivateQmlHelper::applyPreferredBackendToEnvironment();
+    // Must happen before any QtMultimedia usage and before the first window is created.
+    QtMultimediaPrivateQmlHelper::applyPreferredBackends();
 
     QQmlApplicationEngine engine;
     QObject::connect(

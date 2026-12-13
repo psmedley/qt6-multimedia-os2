@@ -6,11 +6,8 @@
 #include "qffmpegvideobuffer_p.h"
 
 #include <QtMultimedia/private/qmultimedia_drm_support_p.h>
+#include <QtMultimedia/private/qmultimedia_va_support_p.h>
 #include <QtMultimedia/private/qvideotexturehelper_p.h>
-
-#include <QtGui/qguiapplication.h>
-#include <QtGui/qopenglfunctions.h>
-#include <QtGui/qpa/qplatformnativeinterface.h>
 
 #include <QtCore/qloggingcategory.h>
 
@@ -34,6 +31,12 @@ namespace QFFmpeg {
 using QtMultimediaPrivate::DRMFormat;
 
 constexpr bool VAExportUseLayers = false;
+
+std::shared_ptr<VAAPITextureConverter> VAAPITextureConverter::create(QRhi *rhi)
+{
+    auto ret = std::shared_ptr<VAAPITextureConverter>(new VAAPITextureConverter(rhi));
+    return ret->rhi ? ret : nullptr;
+}
 
 VAAPITextureConverter::VAAPITextureConverter(QRhi *rhi)
     : TextureConverterBackend(nullptr), eglContext(rhi)
@@ -78,13 +81,15 @@ VAAPITextureConverter::createTextureHandles(AVFrame *frame,
     VASurfaceID vaSurface = (uintptr_t)frame->data[3];
 
     VADRMPRIMESurfaceDescriptor prime = {};
-    if (vaExportSurfaceHandle(vaDisplay, vaSurface, VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2,
-                              VA_EXPORT_SURFACE_READ_ONLY
-                                      | (VAExportUseLayers ? VA_EXPORT_SURFACE_SEPARATE_LAYERS
-                                                           : VA_EXPORT_SURFACE_COMPOSED_LAYERS),
-                              &prime)
-        != VA_STATUS_SUCCESS) {
-        qWarning() << "vaExportSurfaceHandle failed";
+    const auto exportStatus =
+            vaExportSurfaceHandle(vaDisplay, vaSurface, VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2,
+                                  VA_EXPORT_SURFACE_READ_ONLY
+                                          | (VAExportUseLayers ? VA_EXPORT_SURFACE_SEPARATE_LAYERS
+                                                               : VA_EXPORT_SURFACE_COMPOSED_LAYERS),
+                                  &prime);
+    if (exportStatus != VA_STATUS_SUCCESS) {
+        qWarning() << "vaExportSurfaceHandle failed:"
+                   << QtMultimediaPrivate::VAStatus(exportStatus);
         return nullptr;
     }
 
@@ -131,8 +136,8 @@ VAAPITextureConverter::createTextureHandles(AVFrame *frame,
         planes[i].offset = prime.layers[layer].offset[plane];
         planes[i].pitch = prime.layers[layer].pitch[plane];
         planes[i].drmFormat = drm_formats[i];
-        planes[i].modifier =
-                prime.objects[prime.layers[layer].object_index[plane]].drm_format_modifier;
+        planes[i].modifier = QtMultimediaPrivate::DRMModifier(
+                prime.objects[prime.layers[layer].object_index[plane]].drm_format_modifier);
     }
 
     auto textureHandles =

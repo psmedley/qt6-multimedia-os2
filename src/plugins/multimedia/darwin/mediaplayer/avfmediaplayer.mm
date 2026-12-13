@@ -600,6 +600,8 @@ AVFMediaPlayer::~AVFMediaPlayer()
 void AVFMediaPlayer::setVideoSink(QVideoSink *sink)
 {
     m_videoSink = sink ? static_cast<AVFVideoSink *>(sink->platformVideoSink()): nullptr;
+    if (m_videoSink && m_nativeSize.isValid())
+        m_videoSink->setNativeSize(m_nativeSize);
     m_videoOutput->setVideoSink(m_videoSink);
 }
 
@@ -660,6 +662,7 @@ void AVFMediaPlayer::setMedia(const QUrl &content, QIODevice *stream)
 #endif
 
     [m_observer unloadMedia];
+    m_nativeSize = { };
 
     m_resources = content;
     resetStream(stream);
@@ -676,7 +679,7 @@ void AVFMediaPlayer::setMedia(const QUrl &content, QIODevice *stream)
         metaDataChanged();
     }
     resetBufferProgress();
-    for (int i = 0; i < QPlatformMediaPlayer::NTrackTypes; ++i) {
+    for (size_t i = 0; i < QPlatformMediaPlayer::NTrackTypes; ++i) {
         tracks[i].clear();
         nativeTracks[i].clear();
     }
@@ -835,8 +838,7 @@ void AVFMediaPlayer::setPosition(qint64 pos)
         pos = qMin(pos, duration());
     m_requestedPosition = pos;
 
-    CMTime newTime = [playerItem currentTime];
-    newTime.value = (pos / 1000.0f) * newTime.timescale;
+    const CMTime newTime = CMTimeMake(pos, 1000);
     AVFMediaPlayerObserver *observer = m_observer;
     [playerItem seekToTime:newTime toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero
                            completionHandler:^(BOOL finished) {
@@ -1164,7 +1166,7 @@ void AVFMediaPlayer::streamDestroyed()
 void AVFMediaPlayer::updateTracks()
 {
     bool firstLoad = true;
-    for (int i = 0; i < QPlatformMediaPlayer::NTrackTypes; ++i) {
+    for (size_t i = 0; i < QPlatformMediaPlayer::NTrackTypes; ++i) {
         if (tracks[i].count())
             firstLoad = false;
         tracks[i].clear();
@@ -1179,12 +1181,12 @@ void AVFMediaPlayer::updateTracks()
         for (AVPlayerItemTrack *track in tracks) {
             AVAssetTrack *assetTrack = track.assetTrack;
             if (assetTrack) {
-                int qtTrack = -1;
+                std::optional<TrackType> qtTrack;
                 if ([assetTrack.mediaType isEqualToString:AVMediaTypeAudio]) {
-                    qtTrack = QPlatformMediaPlayer::AudioStream;
+                    qtTrack = TrackType::AudioStream;
                     hasAudio = true;
                 } else if ([assetTrack.mediaType isEqualToString:AVMediaTypeVideo]) {
-                    qtTrack = QPlatformMediaPlayer::VideoStream;
+                    qtTrack = TrackType::VideoStream;
                     hasVideo = true;
                     if (m_observer.videoTrack != track) {
                         m_observer.videoTrack = track;
@@ -1195,28 +1197,28 @@ void AVFMediaPlayer::updateTracks()
                     }
                 }
                 else if ([assetTrack.mediaType isEqualToString:AVMediaTypeSubtitle]) {
-                    qtTrack = QPlatformMediaPlayer::SubtitleStream;
+                    qtTrack = TrackType::SubtitleStream;
                 }
-                if (qtTrack != -1) {
+                if (qtTrack) {
                     QMediaMetaData metaData = AVFMetaData::fromAssetTrack(assetTrack);
-                    this->tracks[qtTrack].append(metaData);
-                    nativeTracks[qtTrack].append(track);
+                    this->tracks[*qtTrack].append(metaData);
+                    nativeTracks[*qtTrack].append(track);
                 }
             }
         }
         // subtitles are disabled by default
         if (firstLoad)
-            setActiveTrack(SubtitleStream, -1);
+            setActiveTrack(TrackType::SubtitleStream, -1);
     }
     audioAvailableChanged(hasAudio);
     videoAvailableChanged(hasVideo);
     tracksChanged();
 }
 
-void AVFMediaPlayer::setActiveTrack(QPlatformMediaPlayer::TrackType type, int index)
+void AVFMediaPlayer::setActiveTrack(TrackType type, int index)
 {
     const auto &t = nativeTracks[type];
-    if (type == QPlatformMediaPlayer::SubtitleStream) {
+    if (type == TrackType::SubtitleStream) {
         // subtitle streams are not always automatically enabled on macOS/iOS.
         // this hack ensures they get enables and we actually get the text
         AVPlayerItem *playerItem = m_observer.m_playerItem;
@@ -1230,8 +1232,13 @@ void AVFMediaPlayer::setActiveTrack(QPlatformMediaPlayer::TrackType type, int in
                 if (error)
                     return; // FIXME: handle error
                 auto *options = group.options;
-                if (options.count)
-                    [playerItem selectMediaOption:options.firstObject inMediaSelectionGroup:group];
+                // An explicit selection overrides the OS automatic selection, which can
+                // enable OS-generated subtitles. Deselect for index -1.
+                AVMediaSelectionOption *option =
+                        index >= 0 && options.count ? options.firstObject : nil;
+                if (!option && !group.allowsEmptySelection)
+                    return;
+                [playerItem selectMediaOption:option inMediaSelectionGroup:group];
             }];
         }
     }
@@ -1240,7 +1247,7 @@ void AVFMediaPlayer::setActiveTrack(QPlatformMediaPlayer::TrackType type, int in
     activeTracksChanged();
 }
 
-int AVFMediaPlayer::activeTrack(QPlatformMediaPlayer::TrackType type)
+int AVFMediaPlayer::activeTrack(TrackType type)
 {
     const auto &t = nativeTracks[type];
     for (int i = 0; i < t.count(); ++i)
@@ -1249,12 +1256,12 @@ int AVFMediaPlayer::activeTrack(QPlatformMediaPlayer::TrackType type)
     return -1;
 }
 
-int AVFMediaPlayer::trackCount(QPlatformMediaPlayer::TrackType type)
+int AVFMediaPlayer::trackCount(TrackType type)
 {
     return nativeTracks[type].count();
 }
 
-QMediaMetaData AVFMediaPlayer::trackMetaData(QPlatformMediaPlayer::TrackType type, int trackNumber)
+QMediaMetaData AVFMediaPlayer::trackMetaData(TrackType type, int trackNumber)
 {
     const auto &t = tracks[type];
     if (trackNumber < 0 || trackNumber >= t.count())
@@ -1298,6 +1305,12 @@ void AVFMediaPlayer::resetBufferProgress()
 
 void AVFMediaPlayer::nativeSizeChanged(QSize size)
 {
+    // AVPlayerItem reports a zero presentationSize until the size is known
+    // (and for audio-only media); don't propagate it as a real size.
+    if (size.isEmpty() || size == m_nativeSize)
+        return;
+
+    m_nativeSize = size;
     if (!m_videoSink)
         return;
     m_videoSink->setNativeSize(size);

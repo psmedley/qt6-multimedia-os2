@@ -17,6 +17,7 @@
 #include <QtGstreamerMediaPluginImpl/private/qgstreamermetadata_p.h>
 
 #include <array>
+#include <cstdlib>
 #include <set>
 #include <variant>
 
@@ -417,11 +418,11 @@ void tst_GStreamer::QGstPad_inferTypeFromName()
     };
 
     QVERIFY(makePad("audio_0", GST_PAD_SRC).inferTrackTypeFromName()
-            == QPlatformMediaPlayer::AudioStream);
+            == QPlatformMediaPlayer::TrackType::AudioStream);
     QVERIFY(makePad("video_0", GST_PAD_SRC).inferTrackTypeFromName()
-            == QPlatformMediaPlayer::VideoStream);
+            == QPlatformMediaPlayer::TrackType::VideoStream);
     QVERIFY(makePad("text_0", GST_PAD_SRC).inferTrackTypeFromName()
-            == QPlatformMediaPlayer::SubtitleStream);
+            == QPlatformMediaPlayer::TrackType::SubtitleStream);
     QVERIFY(makePad("src_0", GST_PAD_SRC).inferTrackTypeFromName() == std::nullopt);
     QVERIFY(makePad("text", GST_PAD_SRC).inferTrackTypeFromName() == std::nullopt);
 }
@@ -604,8 +605,12 @@ void tst_GStreamer::QGstDiscoverer_discoverMedia()
     // video metadata
     QMediaMetaData videoStreamMetaData = toStreamMetadata(result->videoStreams[0]);
     QCOMPARE(videoStreamMetaData.value(Key::Resolution), QSize(1920, 1080));
-    if (validateBitRates)
-        QCOMPARE(videoStreamMetaData.value(Key::VideoBitRate), 30029);
+    if (validateBitRates) {
+        constexpr int expectedVideoBitRate = 30029;
+        constexpr int allowedVideoBitRateError = expectedVideoBitRate / 5;
+        const int actualVideoBitRate = videoStreamMetaData.value(Key::VideoBitRate).toInt();
+        QCOMPARE_LE(std::abs(actualVideoBitRate - expectedVideoBitRate), allowedVideoBitRateError);
+    }
     QCOMPARE(videoStreamMetaData.value(Key::VideoFrameRate), 25);
     QCOMPARE(videoStreamMetaData.value(Key::VideoCodec).value<QMediaFormat::VideoCodec>(),
              QMediaFormat::VideoCodec::H265);

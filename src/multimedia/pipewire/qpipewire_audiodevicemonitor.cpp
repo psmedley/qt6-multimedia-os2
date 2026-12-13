@@ -208,7 +208,7 @@ void QAudioDeviceMonitor::objectRemoved(ObjectId id)
     }
 
     for (const SharedObjectRemoveObserver &element : removalObserversForObject)
-        emit element->objectRemoved();
+        Q_EMIT element->objectRemoved();
 
     {
         std::lock_guard guard{ m_pendingRecordsMutex };
@@ -408,9 +408,11 @@ void QAudioDeviceMonitor::updateSourcesOrSinks(std::list<PendingNodeRecord> adde
         std::optional<std::string_view> nodeName = getNodeName(sinkOrSource.properties);
         bool isDefault = (defaultSinkOrSourceNodeName == nodeName);
 
+        constexpr QAudioDevice::Mode deviceMode =
+                Mode == Direction::sink ? QAudioDevice::Mode::Output : QAudioDevice::Mode::Input;
+
         auto devicePrivate = std::make_unique<QPipewireAudioDevicePrivate>(
-                sinkOrSource.properties, sinkOrSource.format, QAudioDevice::Mode::Output,
-                isDefault);
+                sinkOrSource.properties, sinkOrSource.format, deviceMode, isDefault);
 
         QAudioDevice device = QAudioDevicePrivate::createQAudioDevice(std::move(devicePrivate));
 
@@ -436,10 +438,10 @@ void QAudioDeviceMonitor::updateSourcesOrSinks(std::list<PendingNodeRecord> adde
 
         if constexpr (Mode == Direction::sink) {
             m_sinkDeviceList = newDeviceList;
-            emit audioSinksChanged(m_sinkDeviceList);
+            Q_EMIT audioSinksChanged(m_sinkDeviceList);
         } else {
             m_sourceDeviceList = newDeviceList;
-            emit audioSourcesChanged(m_sourceDeviceList);
+            Q_EMIT audioSourcesChanged(m_sourceDeviceList);
         }
     }
 }

@@ -15,6 +15,7 @@
 #include <QtCore/qset.h>
 #include <QtCore/qthread.h>
 #include <QtCore/qthreadpool.h>
+#include <QtGui/qguiapplication.h>
 #include <QtGui/qimage.h>
 #include <QtMultimedia/qvideosink.h>
 
@@ -166,7 +167,28 @@ void imageArriveCallbackTrampoline(OH_ImageReceiverNative * /*receiver*/, void *
 
 } // namespace
 
-QOhosCameraSession::QOhosCameraSession(QObject *parent) : QObject(parent) { }
+QOhosCameraSession::QOhosCameraSession(QObject *parent) : QObject(parent)
+{
+    if (qApp) {
+        connect(qApp, &QGuiApplication::applicationStateChanged, this,
+                &QOhosCameraSession::onApplicationStateChanged);
+    }
+}
+
+void QOhosCameraSession::onApplicationStateChanged()
+{
+    // HarmonyOS revokes camera access in the background and the session is left
+    // dead with no notification, so tear it down and build a new one on return.
+    if (QGuiApplication::applicationState() == Qt::ApplicationActive) {
+        if (m_restoreOnForeground) {
+            m_restoreOnForeground = false;
+            setActive(true);
+        }
+    } else if (m_active) {
+        setActive(false);
+        m_restoreOnForeground = true;
+    }
+}
 
 QOhosCameraSession::~QOhosCameraSession()
 {
@@ -220,6 +242,15 @@ void QOhosCameraSession::setActive(bool active)
 {
     if (m_active == active)
         return;
+
+    // Starting is refused while the application is in the background, so keep
+    // the request and act on it once the application is active again.
+    if (active && qApp && QGuiApplication::applicationState() != Qt::ApplicationActive) {
+        m_restoreOnForeground = true;
+        return;
+    }
+    m_restoreOnForeground = false;
+
     if (active) {
         if (!startSession()) {
             m_pendingStart = true;
@@ -230,7 +261,7 @@ void QOhosCameraSession::setActive(bool active)
         stopSession();
     }
     m_active = active;
-    emit activeChanged(active);
+    Q_EMIT activeChanged(active);
     emitReadyForCaptureChanged();
 }
 
@@ -243,12 +274,12 @@ int QOhosCameraSession::capture(const QString &fileName, bool toBuffer)
 {
     const int id = ++m_lastCaptureId;
     if (!m_active || !m_photoOutput) {
-        emit imageCaptureError(id, QImageCapture::NotReadyError,
+        Q_EMIT imageCaptureError(id, QImageCapture::NotReadyError,
                                tr("Camera not ready for capture"));
         return id;
     }
     if (m_captureInProgress) {
-        emit imageCaptureError(id, QImageCapture::NotReadyError,
+        Q_EMIT imageCaptureError(id, QImageCapture::NotReadyError,
                                tr("Capture already in progress"));
         return id;
     }
@@ -261,7 +292,7 @@ int QOhosCameraSession::capture(const QString &fileName, bool toBuffer)
 
     if (OH_PhotoOutput_Capture(m_photoOutput) != CAMERA_OK) {
         m_captureInProgress = false;
-        emit imageCaptureError(id, QImageCapture::ResourceError,
+        Q_EMIT imageCaptureError(id, QImageCapture::ResourceError,
                                tr("OH_PhotoOutput_Capture failed"));
         emitReadyForCaptureChanged();
     }
@@ -274,23 +305,25 @@ void QOhosCameraSession::onSurfaceReady()
         m_pendingStart = false;
         if (startSession()) {
             m_active = true;
-            emit activeChanged(true);
+            Q_EMIT activeChanged(true);
             emitReadyForCaptureChanged();
         }
         return;
     }
 
-    // Session is already running headless because the sink wasn't ready at
-    // start time. Now that we have a surface, restart with preview attached.
-    if (m_active && !m_previewOutput && m_videoOutput
-        && !m_videoOutput->surfaceId().isEmpty()) {
-        m_active = false;
-        stopSession();
-        if (startSession()) {
-            m_active = true;
-            emit activeChanged(true);
-            emitReadyForCaptureChanged();
-        }
+    // Rebuild when the surface the session was started with has been replaced.
+    if (!m_active || !m_videoOutput)
+        return;
+    const QByteArray surfaceId = m_videoOutput->surfaceId();
+    if (surfaceId.isEmpty() || surfaceId == m_previewSurfaceId)
+        return;
+
+    m_active = false;
+    stopSession();
+    if (startSession()) {
+        m_active = true;
+        Q_EMIT activeChanged(true);
+        emitReadyForCaptureChanged();
     }
 }
 
@@ -303,7 +336,7 @@ void QOhosCameraSession::onCapturedImageAvailable()
     if (OH_ImageReceiverNative_ReadLatestImage(m_imageReceiver, &image) != IMAGE_SUCCESS
         || !image) {
         m_captureInProgress = false;
-        emit imageCaptureError(m_pendingCaptureId, QImageCapture::ResourceError,
+        Q_EMIT imageCaptureError(m_pendingCaptureId, QImageCapture::ResourceError,
                                tr("Failed to read captured image"));
         emitReadyForCaptureChanged();
         return;
@@ -322,22 +355,22 @@ void QOhosCameraSession::onCapturedImageAvailable()
     m_captureInProgress = false;
 
     if (jpegBytes.isEmpty()) {
-        emit imageCaptureError(id, QImageCapture::FormatError,
+        Q_EMIT imageCaptureError(id, QImageCapture::FormatError,
                                tr("Failed to encode captured image"));
         emitReadyForCaptureChanged();
         return;
     }
 
     QImage preview = QImage::fromData(jpegBytes, "JPEG");
-    emit imageExposed(id);
-    emit imageCaptured(id, preview);
+    Q_EMIT imageExposed(id);
+    Q_EMIT imageCaptured(id, preview);
 
     if (toBuffer) {
         QVideoFrame buffer = QVideoFramePrivate::createFrame(
                 std::make_unique<QMemoryVideoBuffer>(QByteArray(jpegBytes),
                                                      preview.bytesPerLine()),
                 QVideoFrameFormat(preview.size(), QVideoFrameFormat::Format_Jpeg));
-        emit imageAvailable(id, buffer);
+        Q_EMIT imageAvailable(id, buffer);
         emitReadyForCaptureChanged();
         return;
     }
@@ -378,9 +411,9 @@ void QOhosCameraSession::onCapturedImageAvailable()
         }
     }
     if (saved) {
-        emit imageSaved(id, resolved);
+        Q_EMIT imageSaved(id, resolved);
     } else {
-        emit imageCaptureError(id, QImageCapture::ResourceError,
+        Q_EMIT imageCaptureError(id, QImageCapture::ResourceError,
                                tr("Could not save captured image to: %1").arg(resolved));
     }
 
@@ -393,7 +426,7 @@ void QOhosCameraSession::emitReadyForCaptureChanged()
     if (m_lastReadyForCapture && *m_lastReadyForCapture == ready)
         return;
     m_lastReadyForCapture = ready;
-    emit readyForCaptureChanged(ready);
+    Q_EMIT readyForCaptureChanged(ready);
 }
 
 bool QOhosCameraSession::ensureManager()
@@ -529,7 +562,7 @@ bool QOhosCameraSession::startSession()
         connect(m_videoOutput.get(), &QOhosVideoOutput::surfaceReady, this,
                 &QOhosCameraSession::onSurfaceReady);
     }
-    QByteArray previewSurfaceId = m_videoOutput->surfaceId();
+    m_previewSurfaceId = m_videoOutput->surfaceId();
 
     if (!ensureManager())
         return false;
@@ -625,11 +658,11 @@ bool QOhosCameraSession::startSession()
         liveSessions().insert(this);
     }
 
-    if (m_videoOutput && !previewSurfaceId.isEmpty()) {
+    if (m_videoOutput && !m_previewSurfaceId.isEmpty()) {
         m_videoOutput->setVideoSize(
                 QSize{ int(previewProfile->size.width), int(previewProfile->size.height) });
         if (OH_CameraManager_CreatePreviewOutput(m_manager, previewProfile,
-                                                 previewSurfaceId.constData(), &m_previewOutput)
+                                                 m_previewSurfaceId.constData(), &m_previewOutput)
                     != CAMERA_OK
             || !m_previewOutput) {
             qCWarning(qLcOhosMediaPlugin) << "CreatePreviewOutput failed";
@@ -700,6 +733,7 @@ void QOhosCameraSession::releaseSession()
         OH_PreviewOutput_Release(m_previewOutput);
         m_previewOutput = nullptr;
     }
+    m_previewSurfaceId.clear();
     if (m_cameraInput) {
         OH_CameraInput_Close(m_cameraInput);
         OH_CameraInput_Release(m_cameraInput);
@@ -927,12 +961,12 @@ void QOhosCameraSession::onRecorderStateNotification(int state)
     if (mapped == m_recorderState)
         return;
     m_recorderState = mapped;
-    emit recorderStateChanged(int(mapped));
+    Q_EMIT recorderStateChanged(int(mapped));
 }
 
 void QOhosCameraSession::onRecorderErrorNotification(int code, const QString &message)
 {
-    emit recorderErrorOccurred(int(QMediaRecorder::ResourceError),
+    Q_EMIT recorderErrorOccurred(int(QMediaRecorder::ResourceError),
                                message.isEmpty()
                                        ? tr("Recorder error %1").arg(code)
                                        : message);
@@ -953,7 +987,7 @@ bool QOhosCameraSession::startRecording(const QMediaEncoderSettings &settings,
                                          const QString &location)
 {
     if (m_recorder) {
-        emit recorderErrorOccurred(int(QMediaRecorder::ResourceError),
+        Q_EMIT recorderErrorOccurred(int(QMediaRecorder::ResourceError),
                                    tr("Recording already in progress"));
         return false;
     }
@@ -964,7 +998,7 @@ bool QOhosCameraSession::startRecording(const QMediaEncoderSettings &settings,
     Camera_VideoProfile videoProfile{};
     if (videoEnabled) {
         if (!findVideoProfile(settings, &videoProfile)) {
-            emit recorderErrorOccurred(int(QMediaRecorder::ResourceError),
+            Q_EMIT recorderErrorOccurred(int(QMediaRecorder::ResourceError),
                                        tr("No matching camera video profile"));
             return false;
         }
@@ -972,7 +1006,7 @@ bool QOhosCameraSession::startRecording(const QMediaEncoderSettings &settings,
 
     m_recorder = OH_AVRecorder_Create();
     if (!m_recorder) {
-        emit recorderErrorOccurred(int(QMediaRecorder::ResourceError),
+        Q_EMIT recorderErrorOccurred(int(QMediaRecorder::ResourceError),
                                    tr("OH_AVRecorder_Create failed"));
         return false;
     }
@@ -993,7 +1027,7 @@ bool QOhosCameraSession::startRecording(const QMediaEncoderSettings &settings,
     int fd = ::open(QFile::encodeName(resolved).constData(),
                     O_RDWR | O_CREAT | O_TRUNC, 0644);
     if (fd < 0) {
-        emit recorderErrorOccurred(int(QMediaRecorder::ResourceError),
+        Q_EMIT recorderErrorOccurred(int(QMediaRecorder::ResourceError),
                                    tr("Could not open output file: %1").arg(resolved));
         destroyRecorder();
         return false;
@@ -1028,7 +1062,7 @@ bool QOhosCameraSession::startRecording(const QMediaEncoderSettings &settings,
     config.maxDuration = 0;
 
     if (OH_AVRecorder_Prepare(m_recorder, &config) != AV_ERR_OK) {
-        emit recorderErrorOccurred(int(QMediaRecorder::FormatError),
+        Q_EMIT recorderErrorOccurred(int(QMediaRecorder::FormatError),
                                    tr("OH_AVRecorder_Prepare failed"));
         ::close(fd);
         destroyRecorder();
@@ -1038,7 +1072,7 @@ bool QOhosCameraSession::startRecording(const QMediaEncoderSettings &settings,
     if (videoEnabled) {
         if (OH_AVRecorder_GetInputSurface(m_recorder, &m_recorderWindow) != AV_ERR_OK
             || !m_recorderWindow) {
-            emit recorderErrorOccurred(int(QMediaRecorder::ResourceError),
+            Q_EMIT recorderErrorOccurred(int(QMediaRecorder::ResourceError),
                                        tr("OH_AVRecorder_GetInputSurface failed"));
             destroyRecorder();
             return false;
@@ -1047,7 +1081,7 @@ bool QOhosCameraSession::startRecording(const QMediaEncoderSettings &settings,
         uint64_t surfaceIdNum = 0;
         if (OH_NativeWindow_GetSurfaceId(m_recorderWindow, &surfaceIdNum) != 0
             || surfaceIdNum == 0) {
-            emit recorderErrorOccurred(int(QMediaRecorder::ResourceError),
+            Q_EMIT recorderErrorOccurred(int(QMediaRecorder::ResourceError),
                                        tr("Failed to obtain recorder surface ID"));
             destroyRecorder();
             return false;
@@ -1055,7 +1089,7 @@ bool QOhosCameraSession::startRecording(const QMediaEncoderSettings &settings,
         const QByteArray surfaceId = QByteArray::number(qulonglong(surfaceIdNum));
 
         if (!attachVideoOutput(videoProfile, surfaceId)) {
-            emit recorderErrorOccurred(int(QMediaRecorder::ResourceError),
+            Q_EMIT recorderErrorOccurred(int(QMediaRecorder::ResourceError),
                                        tr("Failed to attach video output to capture session"));
             destroyRecorder();
             return false;
@@ -1063,7 +1097,7 @@ bool QOhosCameraSession::startRecording(const QMediaEncoderSettings &settings,
     }
 
     if (OH_AVRecorder_Start(m_recorder) != AV_ERR_OK) {
-        emit recorderErrorOccurred(int(QMediaRecorder::ResourceError),
+        Q_EMIT recorderErrorOccurred(int(QMediaRecorder::ResourceError),
                                    tr("OH_AVRecorder_Start failed"));
         detachVideoOutput();
         destroyRecorder();
@@ -1071,7 +1105,7 @@ bool QOhosCameraSession::startRecording(const QMediaEncoderSettings &settings,
     }
 
     m_recorderActualLocation = QUrl::fromLocalFile(resolved);
-    emit recorderActualLocationChanged(m_recorderActualLocation);
+    Q_EMIT recorderActualLocationChanged(m_recorderActualLocation);
     m_recorderPausedMs = 0;
     m_recorderResumeStartMs = 0;
     m_recorderTimer.restart();
@@ -1113,7 +1147,7 @@ void QOhosCameraSession::destroyRecorder()
     m_recorderWindow = nullptr;
     if (m_recorderState != QMediaRecorder::StoppedState) {
         m_recorderState = QMediaRecorder::StoppedState;
-        emit recorderStateChanged(int(QMediaRecorder::StoppedState));
+        Q_EMIT recorderStateChanged(int(QMediaRecorder::StoppedState));
     }
     m_recorderTimer.invalidate();
     m_recorderPausedMs = 0;

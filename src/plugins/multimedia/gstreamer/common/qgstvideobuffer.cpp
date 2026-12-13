@@ -30,7 +30,9 @@
 
 #  if QT_CONFIG(gstreamer_gl_egl) && QT_CONFIG(linux_dmabuf)
 #    include <QtMultimedia/private/qdmabuftextureimporter_p.h>
+#    include <QtMultimedia/private/qeglimagefunctions_p.h>
 #    include <QtMultimedia/private/qmultimedia_drm_support_p.h>
+#    include <QtMultimedia/private/qmultimedia_gl_support_p.h>
 #    include <optional>
 #    include <common/qgstreameregldisplay_p.h>
 #    include <gst/allocators/gstdmabuf.h>
@@ -111,6 +113,8 @@ bool QGstVideoBuffer::isDmaBuf() const
 #if QT_CONFIG(gstreamer_gl_egl) && QT_CONFIG(linux_dmabuf)
 
 using QtMultimediaPrivate::DRMFormat;
+using QtMultimediaPrivate::EGLError;
+using QtMultimediaPrivate::GLError;
 
 static std::optional<DRMFormat>
 fourccFromGstVideoFormat(const GstVideoFormat format, int plane, bool singleEGLImage)
@@ -206,14 +210,13 @@ static void logGlAndEglErrors(const char *context)
     if (!qLcGstVideoBuffer().isDebugEnabled())
         return;
 
-    const GLenum glError = glGetError();
-    const EGLint eglError = eglGetError();
-    if (glError == GL_NO_ERROR && eglError == EGL_SUCCESS)
+    const GLError glError = GLError(glGetError());
+    const EGLError eglError = EGLError(eglGetError());
+    if (glError == GLError::NoError && eglError == EGLError::Success)
         return;
 
     qCDebug(qLcGstVideoBuffer).nospace()
-            << context << ": GL error 0x" << Qt::hex << glError
-            << ", EGL error 0x" << eglError;
+            << context << ": GL error " << glError << ", EGL error " << eglError;
 }
 #endif
 
@@ -314,7 +317,7 @@ static GlTextures mapFromGlTexture(const QGstBufferHandle &bufferHandle, GstVide
 
 #  if QT_CONFIG(gstreamer_gl_egl) && QT_CONFIG(linux_dmabuf)
 static GlTextures mapFromDmaBuffer(QRhi *rhi, const QGstBufferHandle &bufferHandle,
-                                   const QGstVideoInfo &videoInfo, Qt::HANDLE eglDisplay)
+                                   const QGstVideoInfo &videoInfo, EGLDisplay eglDisplay)
 {
     qCDebug(qLcGstVideoBuffer) << "Importing textures from DMA buffer";
     logGlAndEglErrors("mapFromDmaBuffer");
@@ -477,14 +480,15 @@ static GlTextures mapFromDmaBuffer(QRhi *rhi, const QGstBufferHandle &bufferHand
         attr[i++] = EGL_NONE;
         Q_ASSERT(i <= maxAttrCount);
 
-        EGLImage image = eglCreateImage(eglDisplay,
-                                        EGL_NO_CONTEXT,
-                                        EGL_LINUX_DMA_BUF_EXT,
-                                        nullptr,
-                                        attr.data());
-        if (image == EGL_NO_IMAGE_KHR) {
+        using namespace QtMultimediaPrivate;
+        const auto &elgImageFunctions = QEglImageFunctions::instance();
+
+        EGLImageHandle image = elgImageFunctions.eglCreateImage(
+                eglDisplay, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, nullptr,
+                QSpan<const EGLAttrib>(attr.data(), i));
+        if (!image) {
             qCWarning(qLcGstVideoBuffer) << "could not create EGL image for plane" << plane
-                                         << ", EGL error 0x" << Qt::hex << eglGetError();
+                                         << ", EGL error" << EGLError(eglGetError());
             continue;
         }
         logGlAndEglErrors("eglCreateImage");
@@ -496,12 +500,8 @@ static GlTextures mapFromDmaBuffer(QRhi *rhi, const QGstBufferHandle &bufferHand
         #endif
         functions.glBindTexture(target, textures.names[plane]);
 
-        using namespace QtMultimediaPrivate;
-
-        QEglImageFunctions::instance().glEGLImageTargetTexture2DOES(target, image);
+        elgImageFunctions.glEGLImageTargetTexture2DOES(target, image.get());
         logGlAndEglErrors("glEGLImageTargetTexture2DOES");
-
-        eglDestroyImage(eglDisplay, image);
     }
 
     return textures;
@@ -511,15 +511,17 @@ static GlTextures mapFromDmaBuffer(QRhi *rhi, const QGstBufferHandle &bufferHand
 
 QVideoFrameTexturesUPtr QGstVideoBuffer::mapTextures(QRhi &rhi, QVideoFrameTexturesUPtr& /*oldTextures*/)
 {
+    using namespace QtMultimediaPrivate;
+
 #if QT_CONFIG(gstreamer_gl)
     GlTextures textures = {};
     if (m_memoryFormat == QGstCaps::GLTexture)
         textures = mapFromGlTexture(m_buffer, m_frame, m_videoInfo.gstVideoInfo);
 
 #  if QT_CONFIG(gstreamer_gl_egl) && QT_CONFIG(linux_dmabuf)
-    else if (m_memoryFormat == QGstCaps::DMABuf && qGstEglCanMapDmaBuf()
+    else if (m_memoryFormat == QGstCaps::DMABuf && qGstEglCanMapDmaBuf(&rhi)
              && rhi.backend() == QRhi::OpenGLES2)
-        textures = mapFromDmaBuffer(&rhi, m_buffer, m_videoInfo, qGstEglDisplay());
+        textures = mapFromDmaBuffer(&rhi, m_buffer, m_videoInfo, resolveEglDisplay(rhi));
 #  endif
     if (textures.count > 0)
         return std::make_unique<QGstQVideoFrameTextures>(

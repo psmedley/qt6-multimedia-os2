@@ -18,6 +18,7 @@ void EncoderThread::setPaused(bool paused)
 {
     auto guard = lockLoopData();
     m_paused = paused;
+    handlePausedChanged(paused);
 }
 
 void EncoderThread::setAutoStop(bool autoStop)
@@ -30,10 +31,10 @@ void EncoderThread::setEndOfSourceStream()
 {
     {
         auto guard = lockLoopData();
-        m_endOfSourceStream = true;
+        m_endOfSourceStream.store(true, std::memory_order_release);
     }
 
-    emit endOfSourceStream();
+    Q_EMIT endOfSourceStream();
 }
 
 bool EncoderThread::init()

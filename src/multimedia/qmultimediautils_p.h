@@ -18,10 +18,12 @@
 #include <QtMultimedia/qtmultimediaglobal.h>
 #include <QtMultimedia/private/qvideotransformation_p.h>
 #include <QtCore/private/qexpected_p.h>
+#include <QtCore/qlist.h>
 #include <QtCore/qsize.h>
 #include <QtCore/qurl.h>
 #include <QtGui/rhi/qrhi.h>
 
+#include <array>
 #include <memory>
 
 QT_BEGIN_NAMESPACE
@@ -51,6 +53,18 @@ inline QSize qRotatedFrameSize(QSize size, QtVideo::Rotation rotation)
 }
 
 Q_MULTIMEDIA_EXPORT QSize qRotatedFramePresentationSize(const QVideoFrame &frame);
+
+/* Pick the resolution from supportedResolutions that matches requested best.
+ *
+ * The aspect ratios are compared first, so scaling between resolutions doesn't
+ * require cropping or cause distortion. This comparison has a small tolerance
+ * added to it. Then the closest pixel count is picked among the candidates.
+ *
+ * Returns an invalid size if requested is empty, or if supportedResolutions
+ * doesn't contain any valid resolutions.
+ */
+Q_MULTIMEDIA_EXPORT QSize qClosestSupportedResolution(QSize requested,
+                                                      QSpan<const QSize> supportedResolutions);
 
 Q_MULTIMEDIA_EXPORT QUrl qMediaFromUserInput(const QUrl &fileName);
 
@@ -128,6 +142,30 @@ struct QrcMedia
 };
 
 q23::expected<QrcMedia, QString> qCopyQrcToTemporaryFile(QFile &, const QUrl &);
+
+#ifdef Q_OS_UNIX
+Q_MULTIMEDIA_EXPORT int qt_safe_ioctl(int fd, int request, void *arg);
+#endif
+
+// clang-format off
+template <typename Key, typename Value, size_t N>
+#ifdef __cpp_concepts
+requires std::is_enum_v<Key>
+#endif
+class EnumMap : public std::array<Value, N>
+// clang-format on
+{
+    using Base = std::array<Value, N>;
+
+public:
+    using Base::operator[];
+
+    constexpr Value &operator[](Key key) { return Base::operator[](qToUnderlying(key)); }
+    constexpr const Value &operator[](Key key) const
+    {
+        return Base::operator[](qToUnderlying(key));
+    }
+};
 
 } // namespace QtMultimediaPrivate
 

@@ -21,6 +21,10 @@ qt_add_executable(qml-camera-advanced WIN32 MACOSX_BUNDLE
     main.cpp
     qtmultimediaprivateqmlhelper.h
     qtmultimediaprivateqmlhelper.cpp
+    videoframeinfo.h
+    videoframeinfo.cpp
+    imagefileinspector.h
+    imagefileinspector.cpp
 )
 
 set_target_properties(qml-camera-advanced PROPERTIES
@@ -36,7 +40,11 @@ qt_add_qml_module(qml-camera-advanced
         QuickControls.qml
         AllCameraControls.qml
         InfoPage.qml
-        AdvancedPanel.qml
+        SettingsPanel.qml
+        SettingsPanelButton.qml
+        ImageCaptureSettings.qml
+        RecorderSettings.qml
+        VideoOutputSettings.qml
         CameraDeviceSelector.qml
         CameraHelper.qml
         ImageCaptureHelper.qml
@@ -53,6 +61,13 @@ target_link_libraries(qml-camera-advanced PUBLIC
 )
 
 qt_add_ios_ffmpeg_libraries(qml-camera-advanced)
+
+foreach(plugin_aggregate IN ITEMS
+        qtmultimedia_backend_plugins qtmultimedia_quick_plugins qpa_default_plugins)
+    if(TARGET "${plugin_aggregate}")
+        add_dependencies(qml-camera-advanced "${plugin_aggregate}")
+    endif()
+endforeach()
 
 install(TARGETS qml-camera-advanced
     RUNTIME DESTINATION "${INSTALL_EXAMPLEDIR}"

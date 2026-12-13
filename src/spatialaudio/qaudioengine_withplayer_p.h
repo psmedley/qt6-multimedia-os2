@@ -15,8 +15,8 @@
 // We mean it.
 //
 
-#include <QtSpatialAudio/private/qtspatialaudioglobal_p.h>
 #include <QtSpatialAudio/private/qaudioengine_p.h>
+#include <QtSpatialAudio/private/qtspatialaudioglobal_p.h>
 #include <QtMultimedia/qaudiodevice.h>
 
 namespace vraudio {
@@ -52,6 +52,9 @@ public:
     void updateRoomEffects() override;
 
     QAudioFormat audioFormat() const { return m_format; }
+
+    // testing
+    QtMultimediaPrivate::QRtAudioEngine *playbackEngine() const { return m_playbackEngine.get(); }
 
 private:
     using QRtAudioEngine = QtMultimediaPrivate::QRtAudioEngine;

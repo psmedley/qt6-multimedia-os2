@@ -98,9 +98,9 @@ void QV4L2Camera::setActive(bool active)
     else
         stopCapturing();
 
-    emit newVideoFrame({});
+    Q_EMIT newVideoFrame({});
 
-    emit activeChanged(active);
+    Q_EMIT activeChanged(active);
 }
 
 void QV4L2Camera::setCamera(const QCameraDevice &camera)
@@ -262,7 +262,7 @@ void QV4L2Camera::setExposureMode(QCamera::ExposureMode mode)
     if (m_v4l2Info.autoExposureSupported && m_v4l2Info.manualExposureSupported) {
         if (mode != QCamera::ExposureAuto && mode != QCamera::ExposureManual)
             return;
-        int value = QCamera::ExposureAuto ? V4L2_EXPOSURE_AUTO : V4L2_EXPOSURE_MANUAL;
+        int value = mode == QCamera::ExposureAuto ? V4L2_EXPOSURE_AUTO : V4L2_EXPOSURE_MANUAL;
         setV4L2Parameter(V4L2_CID_EXPOSURE_AUTO, value);
         exposureModeChanged(mode);
         return;
@@ -385,7 +385,7 @@ void QV4L2Camera::readFrame()
     frame.setStartTime(secs*1000000 + usecs);
     frame.setEndTime(frame.startTime() + m_frameDuration);
 
-    emit newVideoFrame(frame);
+    Q_EMIT newVideoFrame(frame);
 
     if (!m_memoryTransfer->enqueueBuffer(v4l2Buffer.index))
         qCWarning(qLcV4L2Camera) << "Cannot add buffer";
@@ -468,15 +468,15 @@ void QV4L2Camera::initV4L2Controls()
         if (m_v4l2FileDescriptor->call(VIDIOC_QUERYCTRL, &queryControl)) {
             features |= QCamera::Feature::IsoSensitivity;
             minIsoChanged(queryControl.minimum);
-            maxIsoChanged(queryControl.minimum);
+            maxIsoChanged(queryControl.maximum);
         }
     }
 
     ::memset(&queryControl, 0, sizeof(queryControl));
     queryControl.id = V4L2_CID_FOCUS_ABSOLUTE;
     if (m_v4l2FileDescriptor->call(VIDIOC_QUERYCTRL, &queryControl)) {
-        m_v4l2Info.minExposureAdjustment = queryControl.minimum;
-        m_v4l2Info.maxExposureAdjustment = queryControl.maximum;
+        m_v4l2Info.minFocus = queryControl.minimum;
+        m_v4l2Info.maxFocus = queryControl.maximum;
         features |= QCamera::Feature::FocusDistance;
     }
 
@@ -587,7 +587,7 @@ void QV4L2Camera::setV4L2CameraFormat()
             setCameraBusy();
             return;
         }
-        qWarning() << "Couldn't set video format on v4l2 camera" << strerror(errno);
+        qWarning() << "Couldn't set video format on v4l2 camera" << qt_error_string(errno);
     }
 
     m_v4l2Info.formatInitialized = true;
