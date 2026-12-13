@@ -138,6 +138,7 @@ qt_internal_add_module(Multimedia
         Qt::GuiPrivate
     NO_PCH_SOURCES
         compat/removed_api.cpp
+    OS2_SHORT_NAME Qt6Multm
     ${spi_headers_arg}
 )
 
@@ -240,6 +241,26 @@ qt_internal_extend_target(Multimedia CONDITION QT_FEATURE_alsa
         alsa/qalsaaudiodevices.cpp alsa/qalsaaudiodevices_p.h
     LIBRARIES
         ALSA::ALSA
+)
+
+qt_internal_extend_target(Multimedia CONDITION QT_FEATURE_os2audio
+    SOURCES
+        os2/qos2audioringbuffer_p.h
+        os2/qos2audiostream.cpp os2/qos2audiostream_p.h
+        os2/qos2dartstream.cpp os2/qos2dartstream_p.h
+        os2/qos2audiodevice.cpp os2/qos2audiodevice_p.h
+        os2/qos2audiodevices.cpp os2/qos2audiodevices_p.h
+        os2/qos2audiosink.cpp os2/qos2audiosink_p.h
+        os2/qos2audiosource.cpp os2/qos2audiosource_p.h
+    LIBRARIES
+        mmpm2
+)
+
+qt_internal_extend_target(Multimedia CONDITION QT_FEATURE_os2kai
+    SOURCES
+        os2/qos2kaistream.cpp os2/qos2kaistream_p.h
+    LIBRARIES
+        KAI::KAI
 )
 
 if (QT_FEATURE_pipewire)
@@ -386,7 +407,7 @@ qt_internal_extend_target(Multimedia CONDITION APPLE
 )
 
 
-qt_internal_extend_target(Multimedia CONDITION UNIX
+qt_internal_extend_target(Multimedia CONDITION UNIX OR OS2
     SOURCES
         support/qautoresetevent_pipe_p.h support/qautoresetevent_pipe.cpp
 )
