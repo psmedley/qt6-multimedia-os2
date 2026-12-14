@@ -141,7 +141,7 @@ QOS2AudioStream *QOS2AudioStream::create(Direction direction, QOS2AudioRingBuffe
     return new QOS2DartStream(direction, ring);
 }
 
-QList<QPair<unsigned short, QString>> QOS2AudioStream::availableDevices(Direction direction)
+QList<std::pair<unsigned short, QString>> QOS2AudioStream::availableDevices(Direction direction)
 {
     Q_UNUSED(direction);
 #if QT_CONFIG(os2kai)

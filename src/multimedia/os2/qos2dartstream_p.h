@@ -37,7 +37,7 @@ public:
     bool resume() override;
     bool isOpen() const override { return m_deviceId != 0; }
 
-    static QList<QPair<unsigned short, QString>> availableDevices();
+    static QList<std::pair<unsigned short, QString>> availableDevices();
 
 private:
     static LONG APIENTRY mixEvent(ULONG status, PMCI_MIX_BUFFER buffer, ULONG flags);
