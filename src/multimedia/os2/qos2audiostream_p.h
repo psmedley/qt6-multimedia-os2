@@ -17,7 +17,7 @@
 #include <QtCore/qatomic.h>
 #include <QtCore/qlist.h>
 #include <QtCore/qmutex.h>
-#include <QtCore/qpair.h>
+#include <utility>
 #include <QtCore/qstring.h>
 #include <QtMultimedia/qaudioformat.h>
 
@@ -60,7 +60,7 @@ public:
     static Backend backend(Direction direction);
 
     static QOS2AudioStream *create(Direction direction, QOS2AudioRingBuffer *ring);
-    static QList<QPair<unsigned short, QString>> availableDevices(Direction direction);
+    static QList<std::pair<unsigned short, QString>> availableDevices(Direction direction);
 
 protected:
     QOS2AudioStream(Direction direction, QOS2AudioRingBuffer *ring);

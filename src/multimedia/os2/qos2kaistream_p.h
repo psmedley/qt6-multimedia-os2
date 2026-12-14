@@ -43,7 +43,7 @@ public:
     static bool initialize();
     static void shutdown();
     static bool supportsRecording();
-    static QList<QPair<unsigned short, QString>> availableDevices();
+    static QList<std::pair<unsigned short, QString>> availableDevices();
 
 private:
     static ULONG APIENTRY callback(PVOID data, PVOID buffer, ULONG size);

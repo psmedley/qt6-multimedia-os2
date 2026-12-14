@@ -260,9 +260,9 @@ void QOS2DartStream::handleEvent(PMCI_MIX_BUFFER buffer, ULONG flags)
     }
 }
 
-QList<QPair<unsigned short, QString>> QOS2DartStream::availableDevices()
+QList<std::pair<unsigned short, QString>> QOS2DartStream::availableDevices()
 {
-    QList<QPair<unsigned short, QString>> devices;
+    QList<std::pair<unsigned short, QString>> devices;
 
     char buf[256];
     MCI_SYSINFO_PARMS sysInfo;

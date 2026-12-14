@@ -175,9 +175,9 @@ ULONG QOS2KaiStream::handleCallback(char *buffer, ULONG size)
     return size;
 }
 
-QList<QPair<unsigned short, QString>> QOS2KaiStream::availableDevices()
+QList<std::pair<unsigned short, QString>> QOS2KaiStream::availableDevices()
 {
-    QList<QPair<unsigned short, QString>> devices;
+    QList<std::pair<unsigned short, QString>> devices;
 
 #if defined(QT_KAI_HAS_CARD_API)
     const ULONG count = kaiGetCardCount();
